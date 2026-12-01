@@ -115,6 +115,24 @@ python app.py -c dev -p 8080 -H 0.0.0.0 -d
 python app.py --no-logs
 ```
 
+## Tests
+
+```bash
+uv run pytest
+```
+
+La suite es unitaria. Los tests de integración puntuales (marcados `integracion`) necesitan
+PostgreSQL, porque prueban bloqueos y transacciones que un repositorio falso no reproduce; sin
+`TCI_TEST_POSTGRES_URL` se saltean. Para correrlos con un PostgreSQL descartable:
+
+```bash
+docker run -d --rm --name tci-test-pg -e POSTGRES_PASSWORD=pruebas -e POSTGRES_DB=tci_test -p 55432:5432 postgres:16-alpine
+TCI_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:pruebas@localhost:55432/tci_test uv run pytest -m integracion
+docker stop tci-test-pg
+```
+
+La base indicada se borra en cada test: no usar la de `docker compose`.
+
 ## Keycloak
 
 La integración de Keycloak está deshabilitada en el backend y no se registra su
