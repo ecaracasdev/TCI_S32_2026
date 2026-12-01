@@ -113,6 +113,15 @@ class ServicioReservas:
         if reserva.estado != ACTIVA:
             raise ErrorReserva(409, "reserva_no_activa", f"La reserva está {reserva.estado}; solo se opera sobre reservas activas.")
 
+    async def _tomar_transicion(self, reserva: ReservaDb, hacia: str, **valores) -> None:
+        """Pasa la reserva de activa a ``hacia`` antes de tocar el stock.
+
+        La lectura previa puede estar desactualizada si otra solicitud opera sobre la misma
+        reserva; la condición en la base garantiza que solo una de ellas haga la transición.
+        """
+        if not await self.repositorio.cambiar_estado(reserva.id, ACTIVA, hacia, **valores):
+            raise ErrorReserva(409, "reserva_no_activa", "La reserva ya no está activa: otra operación la modificó.")
+
     async def _liberar_pendiente(self, item: ItemReservaDb, usuario_id: int, motivo: str) -> None:
         """Devuelve al disponible lo reservado que no se consumió."""
         pendiente = item.cantidad - item.cantidad_consumida
@@ -128,14 +137,16 @@ class ServicioReservas:
     async def liberar(self, reserva: ReservaDb, usuario_id: int) -> ReservaResponseDto:
         """RN-05: el encargado autoriza la liberación y el stock vuelve a estar disponible."""
         self._exigir_activa(reserva)
+        await self._tomar_transicion(
+            reserva, LIBERADA,
+            autorizada_por_usuario_id=usuario_id,
+            liberada_por_usuario_id=usuario_id,
+            liberada_en=fecha_actual(),
+        )
         items = (await self.repositorio.items_por_reserva([reserva.id]))[reserva.id]
         for item, _, _ in items:
             await self._liberar_pendiente(item, usuario_id, f"Liberación de la reserva {reserva.id}.")
-        reserva.estado = LIBERADA
-        reserva.autorizada_por_usuario_id = usuario_id
-        reserva.liberada_por_usuario_id = usuario_id
-        reserva.liberada_en = fecha_actual()
-        reserva = await self.repositorio.guardar(reserva)
+        reserva = await self.repositorio.refrescar(reserva)
         return (await self.serializar([reserva]))[0]
 
     async def ejecutar(self, reserva: ReservaDb, consumos: list[dict], usuario_id: int) -> ReservaResponseDto:
@@ -154,6 +165,7 @@ class ServicioReservas:
                 raise ErrorReserva(409, "consumo_excedido", "Se consume más de lo reservado en una partida.")
             por_item[item_id] = consumo["cantidad_consumida"]
 
+        await self._tomar_transicion(reserva, EJECUTADA, ejecutada_en=fecha_actual())
         motivo = f"Ejecución de la reserva {reserva.id}."
         for item in items.values():
             consumida = por_item.get(item.id, 0)
@@ -167,7 +179,5 @@ class ServicioReservas:
                                      variacion_fisica=-consumida, variacion_reservada=-consumida)
                 )
             await self._liberar_pendiente(item, usuario_id, motivo)
-        reserva.estado = EJECUTADA
-        reserva.ejecutada_en = fecha_actual()
-        reserva = await self.repositorio.guardar(reserva)
+        reserva = await self.repositorio.refrescar(reserva)
         return (await self.serializar([reserva]))[0]

@@ -15,6 +15,7 @@ Registro de cambios relevantes del proyecto. Formato basado en [Keep a Changelog
 
 ### Fixed
 
+- Reservas (EC-03, issue #127): dos solicitudes simultáneas sobre la misma reserva podían ejecutarla o liberarla dos veces. Reproducido contra PostgreSQL 16 antes del cambio: con las reservas A (3) y B (3) sobre 10 unidades, la doble liberación de A dejó el reservado en 0 con B todavía activa, y la doble ejecución consumió 4 unidades en lugar de 2. Ahora la reserva pasa de `activa` a su estado final con una sentencia condicionada, antes de tocar el stock y en la misma transacción; la segunda solicitud responde `409 reserva_no_activa` sin cambios. Lo cubren `tests/test_reservas_service.py` (unitarios) y `tests/test_integracion_reservas_postgres.py` (integración con PostgreSQL: doble liberación, doble ejecución, ejecución contra liberación, RN-10 y rollback ante un fallo intermedio). Los tests de concurrencia fallan si se quita la condición.
 - Las variables de entorno `AUTOCONFIG_*` nunca funcionaron: se leían en minúsculas y los campos de la configuración están en mayúsculas, así que el modelo las rechazaba y definir cualquiera hacía fallar la carga de toda la configuración. Ahora se resuelven al nombre real del campo, sin distinguir mayúsculas.
 
 ### Added
