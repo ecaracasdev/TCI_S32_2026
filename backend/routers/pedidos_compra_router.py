@@ -17,7 +17,10 @@ from models.compra_mdl import (
     RecepcionCompraResponseDto,
     RevisarPedidoCompraDto,
 )
+from repositories.destinatarios_repository import RepositorioDestinatarios
 from repositories.pedidos_compra_repository import RepositorioPedidosCompra
+from services.avisos_service import Avisador
+from services.notificaciones import Notificador, obtener_notificador
 from services.pedidos_compra_service import (
     ErrorPedidoCompra,
     ServicioPedidosCompra,
@@ -32,9 +35,12 @@ gestion = requiere_rol("encargado_mantenimiento")
 
 def obtener_servicio(
     sesion: AsyncSession = Depends(get_db),
+    notificador: Notificador = Depends(obtener_notificador),
 ) -> ServicioPedidosCompra:
     """Construye el servicio con la sesión de la solicitud."""
-    return ServicioPedidosCompra(RepositorioPedidosCompra(sesion))
+    return ServicioPedidosCompra(
+        RepositorioPedidosCompra(sesion), Avisador(notificador, RepositorioDestinatarios(sesion))
+    )
 
 
 def error(codigo_http: int, codigo: str, mensaje: str) -> JSONResponse:

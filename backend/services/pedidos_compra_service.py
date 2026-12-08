@@ -25,7 +25,8 @@ class ErrorPedidoCompra(Exception):
 
 
 class ServicioPedidosCompra:
-    def __init__(self, repositorio: RepositorioPedidosCompra):
+    def __init__(self, repositorio: RepositorioPedidosCompra, avisos=None):
+        self.avisos = avisos
         self.repositorio = repositorio
 
     async def serializar_recepciones(self, recepciones: list[RecepcionCompraDb]):
@@ -134,6 +135,8 @@ class ServicioPedidosCompra:
                 )
             )
 
+        if self.avisos:
+            await self.avisos.solicitud_de_compra(pedido, len(partidas))
         return (await self.serializar([pedido]))[0]
 
     async def asignar(self, pedido, datos):
