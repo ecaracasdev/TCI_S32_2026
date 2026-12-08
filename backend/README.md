@@ -243,6 +243,20 @@ uv run python gestionar_acceso.py reemplazar-roles 1 --rol encargado_mantenimien
 
 ---
 
+## Contrato de la API: fuente de verdad
+
+**Manda el backend que corre** (`routers/`). Su Swagger se publica en `/docs` (y el JSON en `/openapi.json`), accesibles sin token.
+
+El contrato v0 es la **referencia de diseño** acordada antes de implementar y no se sirve en producción. Hay tres piezas y cada una tiene un rol distinto:
+
+| Pieza | Capa | Rol |
+|---|---|---|
+| `db/db_models/` | Tablas | Persistencia (SQLAlchemy/SQLModel). |
+| `models/*_mdl.py` | DTOs | Entrada y salida de la API; los comparten el backend y el contrato. |
+| `openapi_v0_contract.py` + `openapi_v0.py` | Contrato | Rutas declarativas sin lógica, usadas solo para generar `docs/spec/openapi-v0.json`. |
+
+Para que no diverjan, `tests/test_contrato_v0.py` compara las rutas: falla si el contrato declara una ruta que el backend no tiene, si el backend expone una que el contrato no declara, o si `docs/spec/openapi-v0.json` quedó desactualizado. Si cambiás rutas o DTOs, regenerá el JSON con `uv run export_openapi_v0.py`. Las rutas del contrato todavía sin implementar están listadas en `PENDIENTES_DE_IMPLEMENTAR` dentro del test.
+
 ## Estructura
 
 ```
