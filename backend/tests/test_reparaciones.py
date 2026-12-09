@@ -1,273 +1,324 @@
-"""Pruebas del CUN-01: tomar una incidencia, registrar repuestos usados (RN-01) y resolverla.
+"""Pruebas unitarias del CUN-01: tomar una incidencia, registrar repuestos usados (RN-01) y resolverla.
 
-Cada prueba arma sus propios datos para no depender del script de datos de prueba.
+Sin base de datos ni HTTP: el servicio usa un repositorio en memoria, las rutas se llaman
+como funciones y RN-01 / RN-02, que viven en SQL, se verifican sobre la sentencia compilada.
 """
 
-import sqlite3
-from pathlib import Path
+import importlib
+import json
 
 import pytest
-from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from app import create_app
-from autenticacion_jwt import crear_hash_contrasena
-from utils import load_config, update_config
+from db.db_models.catalogo import RepuestoDb, RepuestoXUbicacionDb
+from db.db_models.incidencias import IncidenciaDb, InformeResolucionDb, ReparacionDb, UsoRepuestoReparacionDb
+from db.db_models.stock import MovimientoStockDb
+from models.incidencia_mdl import InformeResolucionCreateDto, UsoRepuestoCreateDto
+from repositories.reparaciones_repository import RepositorioReparaciones
+from repositories.stock_repository import RepositorioStock
+from services.reparaciones_service import ErrorReparacion, ServicioReparaciones
+from tests.dobles import SesionFalsa, correr, roles_permitidos, ruta, sql, usuario
 
-CONTRASENA = "Prueba1234"
-ROLES = {
-    "operario": "operario_maquina",
-    "empleado": "empleado_mantenimiento",
-    "encargado": "encargado_mantenimiento",
-    "gerencia": "gerencia_administracion",
-}
-# (id, estado) de las incidencias de la prueba, todas sobre la máquina 1.
-INCIDENCIAS = [(1, "reportada"), (2, "en_triage"), (3, "resuelta")]
-# (id, código, mínimo)
-REPUESTOS = [(1, "REP-1", 5), (2, "REP-2", 1), (3, "REP-3", 0)]
-# (repuesto, ubicación, físico, reservado). El repuesto 2 tiene 3 de sus 4 unidades reservadas.
-EXISTENCIAS = [(1, 1, 5, 0), (1, 2, 3, 0), (2, 1, 4, 3)]
+reparaciones_router = importlib.import_module("routers.reparaciones_router")
+
+EMPLEADO = 2
 
 
-def cargar_datos(base: Path) -> None:
-    with sqlite3.connect(base) as db:
-        for numero, (nombre, rol) in enumerate(ROLES.items(), start=1):
-            db.execute("INSERT INTO roles (id, nombre) VALUES (?, ?)", (numero, rol))
-            db.execute(
-                "INSERT INTO usuarios (id, nombre, apellido, genero, correo, hash_contrasena, verificado)"
-                " VALUES (?, ?, 'Prueba', 'F', ?, ?, 1)",
-                (numero, nombre.title(), f"{nombre}@demo.invalid", crear_hash_contrasena(CONTRASENA)),
-            )
-            db.execute("INSERT INTO usuarios_x_roles (usuario_id, rol_id) VALUES (?, ?)", (numero, numero))
-        db.execute("INSERT INTO tipos_maquina (id, nombre) VALUES (1, 'Prensa')")
-        db.execute("INSERT INTO maquinas (id, codigo, tipo_maquina_id) VALUES (1, 'P-01', 1)")
-        db.executemany(
-            "INSERT INTO incidencias (id, maquina_id, reportada_por_usuario_id, descripcion, estado, turno)"
-            " VALUES (?, 1, 1, 'Pierde aceite.', ?, 'tarde')",
-            INCIDENCIAS,
-        )
-        db.executemany("INSERT INTO ubicaciones (id, codigo) VALUES (?, ?)", [(1, "A-01"), (2, "B-02")])
-        db.executemany(
-            "INSERT INTO repuestos (id, codigo, nombre, stock_minimo) VALUES (?, ?, ?, ?)",
-            [(i, codigo, f"Repuesto {i}", minimo) for i, codigo, minimo in REPUESTOS],
-        )
-        db.executemany(
-            "INSERT INTO repuestos_x_ubicaciones (repuesto_id, ubicacion_id, cantidad_fisica, cantidad_reservada)"
-            " VALUES (?, ?, ?, ?)",
-            EXISTENCIAS,
-        )
+class RepositorioEnMemoria:
+    """Incidencias, reparaciones y existencias; descontar aplica la condición de RN-01."""
+
+    def __init__(self, existencias: dict[tuple[int, int], tuple[int, int]] | None = None):
+        self.existencias = {
+            clave: RepuestoXUbicacionDb(repuesto_id=clave[0], ubicacion_id=clave[1], cantidad_fisica=f, cantidad_reservada=r)
+            for clave, (f, r) in (existencias or {(1, 1): (5, 0), (1, 2): (3, 0), (2, 1): (4, 3)}).items()
+        }
+        self.repuestos = {n: RepuestoDb(id=n, codigo=f"REP-{n}", nombre=f"Repuesto {n}") for n in (1, 2, 3)}
+        self.incidencias = {
+            n: IncidenciaDb(id=n, maquina_id=1, reportada_por_usuario_id=1, descripcion="Pierde aceite.", estado=estado, turno="tarde")
+            for n, estado in ((1, "reportada"), (2, "en_triage"), (3, "resuelta"))
+        }
+        self.reparaciones: dict[int, ReparacionDb] = {}
+        self.usos: list[UsoRepuestoReparacionDb] = []
+        self.informes: list[InformeResolucionDb] = []
+        self.movimientos: list[MovimientoStockDb] = []
+        self.sesion = SesionFalsa()
+
+    def stock(self, repuesto_id: int, ubicacion_id: int) -> tuple[int, int]:
+        existencia = self.existencias[repuesto_id, ubicacion_id]
+        return existencia.cantidad_fisica, existencia.cantidad_reservada
+
+    async def obtener_incidencia(self, incidencia_id):
+        return self.incidencias.get(incidencia_id)
+
+    async def obtener_reparacion(self, reparacion_id):
+        return self.reparaciones.get(reparacion_id)
+
+    async def reparacion_de_incidencia(self, incidencia_id):
+        return next((r for r in self.reparaciones.values() if r.incidencia_id == incidencia_id), None)
+
+    async def obtener_repuesto(self, repuesto_id):
+        return self.repuestos.get(repuesto_id)
+
+    async def existencias_del_repuesto(self, repuesto_id):
+        propias = [e for (r, _), e in self.existencias.items() if r == repuesto_id]
+        return sorted(propias, key=lambda e: (-(e.cantidad_fisica - e.cantidad_reservada), e.ubicacion_id))
+
+    async def descontar(self, repuesto_id, ubicacion_id, cantidad):
+        existencia = self.existencias.get((repuesto_id, ubicacion_id))
+        if existencia is None or existencia.cantidad_fisica - existencia.cantidad_reservada < cantidad:
+            return False
+        existencia.cantidad_fisica -= cantidad
+        return True
+
+    async def uso_de(self, reparacion_id, repuesto_id):
+        return next((u for u in self.usos if (u.reparacion_id, u.repuesto_id) == (reparacion_id, repuesto_id)), None)
+
+    async def usos_de(self, reparacion_id):
+        return [(u, self.repuestos[u.repuesto_id]) for u in self.usos if u.reparacion_id == reparacion_id]
+
+    async def informe_de(self, reparacion_id):
+        return next((i for i in self.informes if i.reparacion_id == reparacion_id), None)
+
+    async def guardar(self, entidad):
+        destino = {
+            ReparacionDb: None, UsoRepuestoReparacionDb: self.usos,
+            InformeResolucionDb: self.informes, MovimientoStockDb: self.movimientos,
+        }
+        if isinstance(entidad, ReparacionDb) and entidad.id is None:
+            entidad.id = len(self.reparaciones) + 1
+            self.reparaciones[entidad.id] = entidad
+        elif type(entidad) in destino and destino[type(entidad)] is not None and entidad not in destino[type(entidad)]:
+            entidad.id = len(destino[type(entidad)]) + 1
+            destino[type(entidad)].append(entidad)
+        return entidad
 
 
-@pytest.fixture
-def entorno(tmp_path: Path):
-    base = tmp_path / "reparaciones.sqlite3"
-    configuracion = load_config(reload=True)
-    jwt = configuracion.auth.JWT.model_copy(update={"HABILITADO": True})
-    app = create_app(
-        cfg=update_config(
-            {
-                "database": {"DB_NAME": base.as_posix()},
-                "auth": configuracion.auth.model_copy(update={"JWT": jwt}),
-                "secrets": {"CLAVE_JWT": "x" * 64},
-            }
-        )
+def preparar(existencias=None):
+    repositorio = RepositorioEnMemoria(existencias)
+    return repositorio, ServicioReparaciones(repositorio)
+
+
+def tomada(incidencia_id: int = 1):
+    repositorio, servicio = preparar()
+    reparacion = correr(servicio.tomar(repositorio.incidencias[incidencia_id], EMPLEADO))
+    return repositorio, servicio, repositorio.reparaciones[reparacion.id]
+
+
+def cuerpo(respuesta) -> dict:
+    return json.loads(respuesta.body)
+
+
+# --- CUN-01: tomar, usar y resolver ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("incidencia_id", [1, 2])
+def test_cun01_tomar_crea_la_reparacion_y_pone_la_incidencia_en_reparacion(incidencia_id):
+    repositorio, servicio = preparar()
+
+    reparacion = correr(servicio.tomar(repositorio.incidencias[incidencia_id], EMPLEADO))
+
+    assert (reparacion.estado, reparacion.empleado_id, reparacion.usos) == ("en_curso", EMPLEADO, [])
+    assert reparacion.iniciada_en is not None
+    assert repositorio.incidencias[incidencia_id].estado == "en_reparacion"
+
+
+def test_cun01_sin_ubicacion_descuenta_de_la_de_mayor_disponible():
+    repositorio, servicio, reparacion = tomada()
+
+    uso = correr(servicio.registrar_uso(reparacion, {"repuesto_id": 1, "cantidad": 2}, EMPLEADO))
+
+    assert (uso.repuesto.codigo, uso.cantidad, uso.usada_por_usuario_id) == ("REP-1", 2, EMPLEADO)
+    assert repositorio.stock(1, 1) == (3, 0)
+    assert repositorio.stock(1, 2) == (3, 0)
+
+
+def test_cun01_el_mismo_repuesto_suma_a_la_linea_y_cada_uso_deja_su_movimiento():
+    repositorio, servicio, reparacion = tomada()
+
+    primero = correr(servicio.registrar_uso(reparacion, {"repuesto_id": 1, "cantidad": 2}, EMPLEADO))
+    segundo = correr(servicio.registrar_uso(reparacion, {"repuesto_id": 1, "cantidad": 1, "ubicacion_id": 2}, EMPLEADO))
+
+    assert segundo.id == primero.id and segundo.cantidad == 3
+    assert repositorio.stock(1, 2) == (2, 0)
+    assert [
+        (m.tipo_movimiento, m.ubicacion_id, m.cantidad, m.variacion_fisica, m.variacion_reservada, m.uso_repuesto_reparacion_id)
+        for m in repositorio.movimientos
+    ] == [("consumo", 1, 2, -2, 0, primero.id), ("consumo", 2, 1, -1, 0, primero.id)]
+
+
+def test_cun01_el_informe_completa_la_reparacion_y_resuelve_la_incidencia():
+    repositorio, servicio, reparacion = tomada()
+
+    informe = correr(servicio.finalizar(reparacion, "Se cambió el retén.", EMPLEADO))
+
+    assert informe.resumen == "Se cambió el retén."
+    assert (reparacion.estado, reparacion.completada_en is not None) == ("completada", True)
+    incidencia = repositorio.incidencias[1]
+    assert (incidencia.estado, incidencia.resuelta_en is not None) == ("resuelta", True)
+    detalle = correr(servicio.serializar(reparacion))
+    assert detalle.informe_resolucion.id == informe.id
+
+
+def test_cun01_una_reparacion_terminada_no_admite_usos_ni_otro_informe():
+    repositorio, servicio, reparacion = tomada()
+    correr(servicio.finalizar(reparacion, "Listo.", EMPLEADO))
+
+    for operacion in (
+        servicio.registrar_uso(reparacion, {"repuesto_id": 1, "cantidad": 1}, EMPLEADO),
+        servicio.finalizar(reparacion, "Otra vez.", EMPLEADO),
+    ):
+        with pytest.raises(ErrorReparacion) as rechazo:
+            correr(operacion)
+        assert (rechazo.value.codigo_http, rechazo.value.codigo) == (409, "reparacion_no_en_curso")
+    assert (repositorio.stock(1, 1), repositorio.stock(1, 2)) == ((5, 0), (3, 0))
+
+
+# --- RN-01: stock insuficiente y reservado --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pedido", "descripcion"),
+    [
+        ({"repuesto_id": 1, "cantidad": 6}, "8 en total, pero ninguna ubicación sola llega a 6"),
+        ({"repuesto_id": 3, "cantidad": 1}, "repuesto sin existencias"),
+        ({"repuesto_id": 2, "cantidad": 2}, "4 físicas con 3 reservadas: solo 1 disponible"),
+    ],
+)
+def test_rn01_stock_insuficiente_se_rechaza_sin_cambios(pedido, descripcion):
+    repositorio, servicio, reparacion = tomada()
+
+    with pytest.raises(ErrorReparacion) as rechazo:
+        correr(servicio.registrar_uso(reparacion, pedido, EMPLEADO))
+
+    assert (rechazo.value.codigo_http, rechazo.value.codigo) == (409, "stock_insuficiente"), descripcion
+    assert repositorio.usos == [] and repositorio.movimientos == []
+    assert (repositorio.stock(1, 1), repositorio.stock(1, 2), repositorio.stock(2, 1)) == ((5, 0), (3, 0), (4, 3))
+
+
+def test_rn01_exactamente_lo_disponible_alcanza():
+    repositorio, servicio, reparacion = tomada()
+
+    correr(servicio.registrar_uso(reparacion, {"repuesto_id": 1, "cantidad": 5, "ubicacion_id": 1}, EMPLEADO))
+    correr(servicio.registrar_uso(reparacion, {"repuesto_id": 2, "cantidad": 1}, EMPLEADO))
+
+    assert repositorio.stock(1, 1) == (0, 0)
+    assert repositorio.stock(2, 1) == (3, 3)
+
+
+def test_rn01_la_sentencia_descuenta_solo_si_el_disponible_alcanza():
+    sesion = SesionFalsa(filas_afectadas=0)
+
+    descontado = correr(RepositorioReparaciones(sesion).descontar(1, 2, 3))
+
+    texto, parametros = sql(sesion.sentencias[0])
+    assert descontado is False
+    assert "cantidad_fisica - repuestos_x_ubicaciones.cantidad_reservada >= %(param_1)s" in texto
+    assert "SET cantidad_fisica=(repuestos_x_ubicaciones.cantidad_fisica - %(cantidad_fisica_1)s)" in texto
+    assert "cantidad_reservada=" not in texto.split("WHERE")[0], "un uso no toca lo reservado"
+    assert (parametros["param_1"], parametros["cantidad_fisica_1"]) == (3, 3)
+
+
+def test_rn01_las_existencias_se_ordenan_por_mayor_disponible():
+    sesion = SesionFalsa()
+
+    correr(RepositorioReparaciones(sesion).existencias_del_repuesto(1))
+
+    texto, _ = sql(sesion.sentencias[0])
+    assert texto.endswith(
+        "ORDER BY repuestos_x_ubicaciones.cantidad_fisica - repuestos_x_ubicaciones.cantidad_reservada DESC,"
+        " repuestos_x_ubicaciones.ubicacion_id"
     )
-    with TestClient(app) as client:
-        cargar_datos(base)
-        yield client, base
-    load_config(reload=True)
 
 
-def sesion(client: TestClient, nombre: str) -> dict:
-    respuesta = client.post(
-        "/auth/token",
-        data={"username": f"{nombre}@demo.invalid", "password": CONTRASENA, "grant_type": "password"},
-    )
-    assert respuesta.status_code == 200, respuesta.text
-    return {"Authorization": f"Bearer {respuesta.json()['access_token']}"}
+def test_rn02_la_alerta_de_umbral_compara_disponible_con_el_minimo():
+    sesion = SesionFalsa()
+
+    correr(RepositorioStock(sesion).listar_alertas(0, 50))
+
+    texto, _ = sql(sesion.sentencias[0])
+    assert "sum(repuestos_x_ubicaciones.cantidad_fisica - repuestos_x_ubicaciones.cantidad_reservada)" in texto
+    assert "<= repuestos.stock_minimo" in texto
 
 
-def existencia(base: Path, repuesto_id: int, ubicacion_id: int) -> tuple[int, int]:
-    """(físico, reservado) de una existencia."""
-    with sqlite3.connect(base) as db:
-        return db.execute(
-            "SELECT cantidad_fisica, cantidad_reservada FROM repuestos_x_ubicaciones"
-            " WHERE repuesto_id = ? AND ubicacion_id = ?",
-            (repuesto_id, ubicacion_id),
-        ).fetchone()
+# --- Errores del flujo ----------------------------------------------------------------------
 
 
-def consultar(base: Path, sql: str, *parametros):
-    with sqlite3.connect(base) as db:
-        return db.execute(sql, parametros).fetchall()
+def test_no_se_toma_una_incidencia_resuelta_ni_dos_veces_la_misma():
+    repositorio, servicio = preparar()
+    correr(servicio.tomar(repositorio.incidencias[1], EMPLEADO))
+
+    for incidencia_id, codigo in ((3, "estado_invalido"), (1, "incidencia_ya_tomada")):
+        with pytest.raises(ErrorReparacion) as rechazo:
+            correr(servicio.tomar(repositorio.incidencias[incidencia_id], EMPLEADO))
+        assert (rechazo.value.codigo_http, rechazo.value.codigo) == (409, codigo)
+    assert len(repositorio.reparaciones) == 1
 
 
-def tomar(client: TestClient, empleado: dict, incidencia_id: int = 1) -> dict:
-    respuesta = client.post(f"/api/v0/incidencias/{incidencia_id}/reparacion", headers=empleado)
-    assert respuesta.status_code == 201, respuesta.text
-    return respuesta.json()
+def test_repuesto_inexistente_al_registrar_uso():
+    _, servicio, reparacion = tomada()
+
+    with pytest.raises(ErrorReparacion) as rechazo:
+        correr(servicio.registrar_uso(reparacion, {"repuesto_id": 999, "cantidad": 1}, EMPLEADO))
+
+    assert (rechazo.value.codigo_http, rechazo.value.codigo) == (404, "repuesto_inexistente")
 
 
-def test_cun01_tomar_registrar_usos_y_resolver(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado")
+def test_el_router_deshace_los_cambios_cuando_el_servicio_rechaza():
+    repositorio, servicio, reparacion = tomada()
 
-    reparacion = tomar(client, empleado)
-    assert (reparacion["estado"], reparacion["empleado_id"], reparacion["usos"]) == ("en_curso", 2, [])
-    incidencia = client.get("/api/v0/incidencias/1", headers=empleado).json()
-    assert (incidencia["estado"], incidencia["reparacion_id"]) == ("en_reparacion", reparacion["id"])
+    respuesta = correr(reparaciones_router.registrar_uso_repuesto(
+        reparacion_id=reparacion.id, datos=UsoRepuestoCreateDto(repuesto_id=1, cantidad=6),
+        usuario=usuario(id=EMPLEADO), servicio=servicio,
+    ))
 
-    # Sin ubicación indicada, descuenta de la que tiene más disponible (A-01, con 5).
-    uso = client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/usos", headers=empleado, json={"repuesto_id": 1, "cantidad": 2}
-    )
-    assert uso.status_code == 201, uso.text
-    assert (uso.json()["repuesto"]["codigo"], uso.json()["cantidad"], uso.json()["usada_por_usuario_id"]) == ("REP-1", 2, 2)
-    assert existencia(base, 1, 1) == (3, 0)
-    # El mismo repuesto, indicando la ubicación: se suma a la misma línea.
-    otra = client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/usos",
-        headers=empleado,
-        json={"repuesto_id": 1, "cantidad": 1, "ubicacion_id": 2},
-    )
-    assert otra.status_code == 201, otra.text
-    assert otra.json()["cantidad"] == 3
-    assert existencia(base, 1, 2) == (2, 0)
-    # Cada uso deja su movimiento de consumo, enlazado a la línea (RN-06).
-    assert consultar(
-        base,
-        "SELECT ubicacion_id, cantidad, variacion_fisica, variacion_reservada FROM movimientos_stock"
-        " WHERE tipo_movimiento = 'consumo' AND uso_repuesto_reparacion_id = ? ORDER BY id",
-        uso.json()["id"],
-    ) == [(1, 2, -2, 0), (2, 1, -1, 0)]
-
-    detalle = client.get(f"/api/v0/reparaciones/{reparacion['id']}", headers=empleado).json()
-    assert [(u["repuesto"]["codigo"], u["cantidad"]) for u in detalle["usos"]] == [("REP-1", 3)]
-    assert detalle["informe_resolucion"] is None
-
-    informe = client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/informe",
-        headers=empleado,
-        json={"resumen": "Se cambió el retén y se repuso el aceite."},
-    )
-    assert informe.status_code == 201, informe.text
-    assert informe.json()["resumen"] == "Se cambió el retén y se repuso el aceite."
-    incidencia = client.get("/api/v0/incidencias/1", headers=empleado).json()
-    assert incidencia["estado"] == "resuelta"
-    assert incidencia["resuelta_en"] is not None
-    detalle = client.get(f"/api/v0/reparaciones/{reparacion['id']}", headers=empleado).json()
-    assert detalle["estado"] == "completada"
-    assert detalle["completada_en"] is not None
-    assert detalle["informe_resolucion"]["id"] == informe.json()["id"]
-
-    # Una reparación terminada ya no admite usos ni otro informe, y el stock no cambia.
-    tarde = client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/usos", headers=empleado, json={"repuesto_id": 1, "cantidad": 1}
-    )
-    assert (tarde.status_code, tarde.json()["codigo"]) == (409, "reparacion_no_en_curso")
-    otro_informe = client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/informe", headers=empleado, json={"resumen": "Otra vez."}
-    )
-    assert (otro_informe.status_code, otro_informe.json()["codigo"]) == (409, "reparacion_no_en_curso")
-    assert (existencia(base, 1, 1), existencia(base, 1, 2)) == ((3, 0), (2, 0))
+    assert (respuesta.status_code, cuerpo(respuesta)["codigo"]) == (409, "stock_insuficiente")
+    assert repositorio.sesion.rollback_hecho
 
 
-def test_rn01_stock_insuficiente_se_rechaza_sin_cambios(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado")
-    reparacion = tomar(client, empleado)
-    ruta = f"/api/v0/reparaciones/{reparacion['id']}/usos"
+def test_inexistentes_responden_404():
+    _, servicio = preparar()
+    empleado = usuario(id=EMPLEADO)
 
-    # Hay 8 en total, pero ninguna ubicación sola llega a 6.
-    rechazo = client.post(ruta, headers=empleado, json={"repuesto_id": 1, "cantidad": 6})
-
-    assert (rechazo.status_code, rechazo.json()["codigo"]) == (409, "stock_insuficiente")
-    assert (existencia(base, 1, 1), existencia(base, 1, 2)) == ((5, 0), (3, 0))
-    assert consultar(base, "SELECT count(*) FROM usos_repuestos_reparacion") == [(0,)]
-    assert consultar(base, "SELECT count(*) FROM movimientos_stock") == [(0,)]
-    # Exactamente lo disponible sí alcanza y deja el físico en cero.
-    exacto = client.post(ruta, headers=empleado, json={"repuesto_id": 1, "cantidad": 5, "ubicacion_id": 1})
-    assert exacto.status_code == 201, exacto.text
-    assert existencia(base, 1, 1) == (0, 0)
-    # Un repuesto sin existencias no tiene de dónde descontar.
-    sin_stock = client.post(ruta, headers=empleado, json={"repuesto_id": 3, "cantidad": 1})
-    assert (sin_stock.status_code, sin_stock.json()["codigo"]) == (409, "stock_insuficiente")
-
-
-def test_rn01_no_usa_lo_reservado_para_otra_tarea(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado")
-    reparacion = tomar(client, empleado)
-    ruta = f"/api/v0/reparaciones/{reparacion['id']}/usos"
-
-    # REP-2 tiene 4 físicas pero 3 reservadas (RN-05): solo 1 disponible.
-    rechazo = client.post(ruta, headers=empleado, json={"repuesto_id": 2, "cantidad": 2})
-    assert (rechazo.status_code, rechazo.json()["codigo"]) == (409, "stock_insuficiente")
-    assert existencia(base, 2, 1) == (4, 3)
-
-    assert client.post(ruta, headers=empleado, json={"repuesto_id": 2, "cantidad": 1}).status_code == 201
-    assert existencia(base, 2, 1) == (3, 3)
-
-
-def test_rn02_el_uso_puede_disparar_la_alerta_de_umbral(entorno):
-    client, _ = entorno
-    empleado = sesion(client, "empleado")
-    reparacion = tomar(client, empleado)
-
-    def en_alerta() -> bool:
-        alertas = client.get("/api/v0/stock/alertas", headers=empleado).json()["items"]
-        return "REP-1" in {a["repuesto"]["codigo"] for a in alertas}
-
-    # REP-1: 8 disponibles, mínimo 5.
-    assert not en_alerta()
-    client.post(
-        f"/api/v0/reparaciones/{reparacion['id']}/usos", headers=empleado, json={"repuesto_id": 1, "cantidad": 3}
-    )
-    assert en_alerta()
-
-
-def test_errores_del_flujo(entorno):
-    client, _ = entorno
-    empleado = sesion(client, "empleado")
-
-    # Se puede tomar una incidencia en triage, pero no una resuelta ni dos veces la misma.
-    assert tomar(client, empleado, 2)["estado"] == "en_curso"
-    resuelta = client.post("/api/v0/incidencias/3/reparacion", headers=empleado)
-    assert (resuelta.status_code, resuelta.json()["codigo"]) == (409, "estado_invalido")
-    reparacion = tomar(client, empleado, 1)
-    repetida = client.post("/api/v0/incidencias/1/reparacion", headers=empleado)
-    assert (repetida.status_code, repetida.json()["codigo"]) == (409, "incidencia_ya_tomada")
-    assert client.post("/api/v0/incidencias/999/reparacion", headers=empleado).json()["codigo"] == "incidencia_inexistente"
-
-    ruta = f"/api/v0/reparaciones/{reparacion['id']}/usos"
-    assert client.post(ruta, headers=empleado, json={"repuesto_id": 999, "cantidad": 1}).json()["codigo"] == "repuesto_inexistente"
-    assert client.post(ruta, headers=empleado, json={"repuesto_id": 1, "cantidad": 0}).status_code == 422
-    assert client.post(ruta, headers=empleado, json={"repuesto_id": 1, "cantidad": 1.5}).status_code == 422
-    assert client.get("/api/v0/reparaciones/999", headers=empleado).json()["codigo"] == "reparacion_inexistente"
-    assert client.post("/api/v0/reparaciones/999/usos", headers=empleado, json={"repuesto_id": 1, "cantidad": 1}).status_code == 404
-    assert client.post(f"/api/v0/reparaciones/{reparacion['id']}/informe", headers=empleado, json={"resumen": ""}).status_code == 422
-
-
-def test_permisos_por_rol(entorno):
-    client, _ = entorno
-    cabeceras = {nombre: sesion(client, nombre) for nombre in ROLES}
-    reparacion = tomar(client, cabeceras["empleado"])
-
-    for nombre in ("operario", "encargado", "gerencia"):
-        assert client.post("/api/v0/incidencias/2/reparacion", headers=cabeceras[nombre]).status_code == 403
-        uso = client.post(
-            f"/api/v0/reparaciones/{reparacion['id']}/usos",
-            headers=cabeceras[nombre],
-            json={"repuesto_id": 1, "cantidad": 1},
-        )
-        assert uso.status_code == 403
-        informe = client.post(
-            f"/api/v0/reparaciones/{reparacion['id']}/informe", headers=cabeceras[nombre], json={"resumen": "x"}
-        )
-        assert informe.status_code == 403
-    consulta = {
-        nombre: client.get(f"/api/v0/reparaciones/{reparacion['id']}", headers=cabeceras[nombre]).status_code
-        for nombre in ROLES
+    respuestas = {
+        "incidencia": correr(reparaciones_router.tomar_incidencia(incidencia_id=999, usuario=empleado, servicio=servicio)),
+        "consulta": correr(reparaciones_router.obtener_reparacion(reparacion_id=999, usuario=empleado, servicio=servicio)),
+        "uso": correr(reparaciones_router.registrar_uso_repuesto(
+            reparacion_id=999, datos=UsoRepuestoCreateDto(repuesto_id=1, cantidad=1), usuario=empleado, servicio=servicio)),
+        "informe": correr(reparaciones_router.registrar_informe_resolucion(
+            reparacion_id=999, datos=InformeResolucionCreateDto(resumen="x"), usuario=empleado, servicio=servicio)),
     }
-    assert consulta == {"operario": 403, "empleado": 200, "encargado": 200, "gerencia": 200}
-    assert client.get(f"/api/v0/reparaciones/{reparacion['id']}").status_code == 401
-    assert client.post("/api/v0/incidencias/2/reparacion").status_code == 401
+
+    assert {clave: (r.status_code, cuerpo(r)["codigo"]) for clave, r in respuestas.items()} == {
+        "incidencia": (404, "incidencia_inexistente"),
+        "consulta": (404, "reparacion_inexistente"),
+        "uso": (404, "reparacion_inexistente"),
+        "informe": (404, "reparacion_inexistente"),
+    }
+
+
+@pytest.mark.parametrize("cantidad", [0, 1.5, -1])
+def test_el_uso_exige_una_cantidad_entera_positiva(cantidad):
+    with pytest.raises(ValidationError):
+        UsoRepuestoCreateDto(repuesto_id=1, cantidad=cantidad)
+
+
+def test_el_informe_exige_un_resumen():
+    with pytest.raises(ValidationError):
+        InformeResolucionCreateDto(resumen="")
+
+
+# --- Permisos -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("metodo", "camino", "permitidos"),
+    [
+        ("POST", "/api/v0/incidencias/{incidencia_id}/reparacion", {"empleado_mantenimiento"}),
+        ("POST", "/api/v0/reparaciones/{reparacion_id}/usos", {"empleado_mantenimiento"}),
+        ("POST", "/api/v0/reparaciones/{reparacion_id}/informe", {"empleado_mantenimiento"}),
+        ("GET", "/api/v0/reparaciones/{reparacion_id}",
+         {"empleado_mantenimiento", "encargado_mantenimiento", "gerencia_administracion"}),
+    ],
+)
+def test_permisos_por_ruta(metodo, camino, permitidos):
+    assert roles_permitidos(ruta(reparaciones_router.router, metodo, camino)) == permitidos

@@ -1,40 +1,28 @@
-"""Cobertura de la base de prueba que carga datos_prueba.py."""
+"""Pruebas unitarias de los datos de prueba que carga datos_prueba.py.
 
-import sqlite3
-from pathlib import Path
+Sin base de datos: la carga corre contra una sesión en memoria que asigna IDs al hacer
+flush, y la coherencia (RN-06, reservas, claves foráneas) se verifica sobre los objetos
+que se agregaron.
+"""
 
+from collections import Counter, defaultdict
+from types import SimpleNamespace
+
+import pytest
 from typer.testing import CliRunner
 
 import datos_prueba as modulo_datos_prueba
-from autenticacion_jwt import verificar_contrasena
 from datos_prueba import aplicacion as datos_prueba
-from gestionar_acceso import aplicacion as gestionar_acceso
+from db.db_models import (
+    FotoIncidenciaDb, IncidenciaDb, InformeResolucionDb, ItemReservaDb, MaquinaDb, MovimientoStockDb,
+    PedidoCompraDb, RecepcionCompraDb, RepuestoDb, RepuestoXUbicacionDb, ReparacionDb, ReservaDb,
+)
+from dummy_db import paso_01_usuarios
+from tests.dobles import SesionFalsa, correr, sql
 from dummy_db.paso_02_catalogo import MAQUINAS, REPUESTOS
 from dummy_db.paso_03_incidencias import INCIDENCIAS, REPARACIONES
 from dummy_db.paso_04_compras import PEDIDOS_COMPRA
 from dummy_db.paso_05_stock import RESERVAS
-
-
-def _configurar(tmp_path: Path) -> tuple[Path, Path]:
-    base = tmp_path / "prueba.sqlite3"
-    config = tmp_path / "config.toml"
-    original = Path("config.toml").read_text(encoding="utf-8")
-    config.write_text(
-        original.replace('DB_NAME = "data/db.sqlite3"', f'DB_NAME = "{base.as_posix()}"'),
-        encoding="utf-8",
-    )
-    return config, base
-
-
-def _cargar(config: Path, *extra: str, entrada: str | None = None):
-    cargar_config = modulo_datos_prueba.load_config
-    modulo_datos_prueba.load_config = lambda entorno, reload: cargar_config(config, reload=reload)
-    try:
-        return CliRunner().invoke(
-            datos_prueba, ["--config", "dev", *extra], input=entrada
-        )
-    finally:
-        modulo_datos_prueba.load_config = cargar_config
 
 
 def test_config_solo_acepta_nombre_de_entorno():
@@ -69,117 +57,225 @@ def test_datos_dummy_tienen_referencias_y_cantidades_coherentes():
     assert all(cantidad <= repuestos[codigo][1] for codigo, cantidad in reservados.items())
 
 
-def test_carga_datos_coherentes(tmp_path):
-    config, base = _configurar(tmp_path)
 
-    resultado = _cargar(config)
 
-    assert resultado.exit_code == 0, resultado.output
-    assert "10 reparaciones" in resultado.output
-    with sqlite3.connect(base) as db:
-        assert db.execute("SELECT count(*) FROM maquinas").fetchone()[0] == 18
-        assert db.execute("SELECT count(*) FROM repuestos").fetchone()[0] == 13
-        assert db.execute("SELECT count(*) FROM incidencias").fetchone()[0] == 19
-        assert db.execute("SELECT count(*) FROM fotos_incidencias").fetchone()[0] == 3
-        assert db.execute("SELECT count(*) FROM reparaciones").fetchone()[0] == 10
-        assert db.execute("SELECT count(*) FROM informes_resolucion").fetchone()[0] == 3
-        estados_reparacion = dict(db.execute("SELECT estado, count(*) FROM reparaciones GROUP BY estado"))
-        assert estados_reparacion == {"en_curso": 5, "pendiente_repuesto": 2, "completada": 3}
-        assert db.execute("""
-            SELECT count(*) FROM reparaciones r JOIN incidencias i ON i.id = r.incidencia_id
-            WHERE (r.estado = 'en_curso' AND i.estado != 'en_reparacion')
-               OR (r.estado = 'pendiente_repuesto' AND i.estado != 'pendiente_repuesto')
-               OR (r.estado = 'completada' AND i.estado != 'resuelta')
-               OR r.iniciada_en < i.reportada_en
-               OR (r.completada_en IS NOT NULL AND r.completada_en < r.iniciada_en)
-        """).fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM pedidos_compra").fetchone()[0] == 9
-        assert db.execute("SELECT count(*) FROM recepciones_compra").fetchone()[0] == 3
-        assert db.execute("SELECT count(*) FROM reservas").fetchone()[0] == 3
-        assert db.execute("SELECT count(DISTINCT estado) FROM incidencias").fetchone()[0] == 5
-        hashes = db.execute("SELECT hash_contrasena FROM usuarios").fetchall()
-        assert len(hashes) == 5
-        assert all(verificar_contrasena("test", valor) for (valor,) in hashes)
-        # El stock de cada ubicación es la suma de sus movimientos (RN-06).
-        descuadrados = db.execute(
-            """
-            SELECT x.repuesto_id FROM repuestos_x_ubicaciones x
-            LEFT JOIN movimientos_stock m
-              ON m.repuesto_id = x.repuesto_id AND m.ubicacion_id = x.ubicacion_id
-            GROUP BY x.repuesto_id, x.ubicacion_id
-            HAVING x.cantidad_fisica != coalesce(sum(m.variacion_fisica), 0)
-                OR x.cantidad_reservada != coalesce(sum(m.variacion_reservada), 0)
-            """
-        ).fetchall()
-        assert descuadrados == []
-        reservado = db.execute("SELECT sum(cantidad_reservada) FROM repuestos_x_ubicaciones").fetchone()[0]
-        en_reservas = db.execute("SELECT sum(cantidad - cantidad_consumida) FROM items_reserva").fetchone()[0]
-        assert reservado == en_reservas
-        # Hay repuestos en alerta (RN-02) y repuestos con stock suficiente.
-        disponibles = db.execute(
-            """
-            SELECT sum(x.cantidad_fisica - x.cantidad_reservada) <= r.stock_minimo
-            FROM repuestos r JOIN repuestos_x_ubicaciones x ON x.repuesto_id = r.id
-            GROUP BY r.id
-            """
-        ).fetchall()
-        assert {en_alerta for (en_alerta,) in disponibles} == {0, 1}
-        estados_pedido = {estado for (estado,) in db.execute("SELECT estado FROM pedidos_compra")}
-        assert estados_pedido == {
-            "creado", "pendiente_revision", "pendiente_aprobacion", "confirmado",
-            "cancelado", "pendiente_recepcion", "recibido",
+USUARIOS = {clave: numero for numero, (clave, *_) in enumerate(paso_01_usuarios.USUARIOS, start=1)}
+
+
+@pytest.fixture(scope="module")
+def cargados():
+    """Corre la carga del dominio contra una sesión en memoria."""
+    sesion = SesionFalsa()
+    cantidades = correr(modulo_datos_prueba._cargar_dominio(sesion, USUARIOS))
+    return sesion, cantidades
+
+
+def test_carga_las_cantidades_esperadas(cargados):
+    sesion, cantidades = cargados
+
+    conteo = Counter(type(entidad) for entidad in sesion.agregados)
+    assert {clase.__name__: conteo[clase] for clase in (
+        MaquinaDb, RepuestoDb, IncidenciaDb, FotoIncidenciaDb, ReparacionDb, InformeResolucionDb,
+        PedidoCompraDb, RecepcionCompraDb, ReservaDb,
+    )} == {
+        "MaquinaDb": 18, "RepuestoDb": 13, "IncidenciaDb": 19, "FotoIncidenciaDb": 3, "ReparacionDb": 10,
+        "InformeResolucionDb": 3, "PedidoCompraDb": 9, "RecepcionCompraDb": 3, "ReservaDb": 3,
+    }
+    assert cantidades["reparaciones"] == 10
+
+
+def test_estados_cubren_todos_los_casos_de_la_demo(cargados):
+    sesion, _ = cargados
+
+    assert Counter(r.estado for r in sesion.de_tipo(ReparacionDb)) == {"en_curso": 5, "pendiente_repuesto": 2, "completada": 3}
+    assert len({i.estado for i in sesion.de_tipo(IncidenciaDb)}) == 5
+    assert {p.estado for p in sesion.de_tipo(PedidoCompraDb)} == {
+        "creado", "pendiente_revision", "pendiente_aprobacion", "confirmado",
+        "cancelado", "pendiente_recepcion", "recibido",
+    }
+
+
+def test_cada_reparacion_es_coherente_con_su_incidencia(cargados):
+    sesion, _ = cargados
+    incidencias = {i.id: i for i in sesion.de_tipo(IncidenciaDb)}
+    esperado = {"en_curso": "en_reparacion", "pendiente_repuesto": "pendiente_repuesto", "completada": "resuelta"}
+
+    for reparacion in sesion.de_tipo(ReparacionDb):
+        incidencia = incidencias[reparacion.incidencia_id]
+        assert incidencia.estado == esperado[reparacion.estado]
+        assert reparacion.iniciada_en >= incidencia.reportada_en
+        assert reparacion.completada_en is None or reparacion.completada_en >= reparacion.iniciada_en
+
+
+def test_rn06_el_stock_de_cada_ubicacion_es_la_suma_de_sus_movimientos(cargados):
+    sesion, _ = cargados
+    variaciones = defaultdict(lambda: [0, 0])
+    for movimiento in sesion.de_tipo(MovimientoStockDb):
+        clave = movimiento.repuesto_id, movimiento.ubicacion_id
+        variaciones[clave][0] += movimiento.variacion_fisica
+        variaciones[clave][1] += movimiento.variacion_reservada
+
+    existencias = sesion.de_tipo(RepuestoXUbicacionDb)
+    assert existencias
+    for existencia in existencias:
+        clave = existencia.repuesto_id, existencia.ubicacion_id
+        assert [existencia.cantidad_fisica, existencia.cantidad_reservada] == variaciones[clave], clave
+
+
+def test_lo_reservado_coincide_con_lo_pendiente_de_las_reservas(cargados):
+    sesion, _ = cargados
+
+    reservado = sum(e.cantidad_reservada for e in sesion.de_tipo(RepuestoXUbicacionDb))
+    pendiente = sum(i.cantidad - i.cantidad_consumida for i in sesion.de_tipo(ItemReservaDb))
+
+    assert reservado == pendiente > 0
+
+
+def test_hay_repuestos_en_alerta_y_repuestos_con_stock_suficiente(cargados):
+    sesion, _ = cargados
+    disponible = defaultdict(int)
+    for existencia in sesion.de_tipo(RepuestoXUbicacionDb):
+        disponible[existencia.repuesto_id] += existencia.cantidad_fisica - existencia.cantidad_reservada
+
+    en_alerta = {disponible[r.id] <= r.stock_minimo for r in sesion.de_tipo(RepuestoDb) if r.id in disponible}
+
+    assert en_alerta == {True, False}
+
+
+def test_toda_clave_foranea_apunta_a_un_registro_cargado(cargados):
+    sesion, _ = cargados
+    ids = defaultdict(set, {"usuarios": set(USUARIOS.values())})
+    for entidad in sesion.agregados:
+        if getattr(entidad, "id", None) is not None:
+            ids[type(entidad).__tablename__].add(entidad.id)
+
+    for entidad in sesion.agregados:
+        for columna in type(entidad).__table__.columns:
+            for foranea in columna.foreign_keys:
+                valor = getattr(entidad, columna.name)
+                assert valor is None or valor in ids[foranea.column.table.name], (
+                    f"{type(entidad).__name__}.{columna.name}={valor} no existe en {foranea.column.table.name}"
+                )
+
+
+# --- Usuarios de prueba ---------------------------------------------------------------------
+
+
+class ServicioDeUsuarios:
+    """Doble de ServicioAutenticacion: guarda roles y usuarios en memoria."""
+
+    def __init__(self, existentes: dict[str, str] | None = None):
+        self.roles = set((existentes or {}).values())
+        self.usuarios = {
+            correo: SimpleNamespace(id=numero, correo=correo, roles=[SimpleNamespace(nombre=rol)], contrasena="previa")
+            for numero, (correo, rol) in enumerate((existentes or {}).items(), start=1)
         }
-        roles = {rol for (rol,) in db.execute("SELECT nombre FROM roles")}
-        assert roles == {
-            "operario_maquina", "empleado_mantenimiento",
-            "encargado_mantenimiento", "gerencia_administracion",
-        }
-        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        self.creados = []
+        self.sesion = SimpleNamespace(scalars=self._roles)
+
+    async def _roles(self, _consulta):
+        return SimpleNamespace(all=lambda: list(self.roles))
+
+    async def crear_rol(self, dto):
+        self.roles.add(dto.nombre)
+
+    async def buscar_usuario_por_correo(self, correo):
+        return self.usuarios.get(correo)
+
+    async def crear_usuario(self, dto):
+        nuevo = SimpleNamespace(id=100 + len(self.creados), correo=dto.correo, contrasena=dto.contrasena,
+                                roles=[SimpleNamespace(nombre=rol) for rol in dto.roles])
+        self.usuarios[dto.correo] = nuevo
+        self.creados.append(nuevo)
+        return nuevo
 
 
-def test_no_duplica_y_reinicia_sin_tocar_usuarios(tmp_path):
-    config, base = _configurar(tmp_path)
-    assert _cargar(config).exit_code == 0
-    with sqlite3.connect(base) as db:
-        db.execute(
-            "INSERT INTO incidencias (maquina_id, reportada_por_usuario_id, descripcion, estado, turno)"
-            " VALUES (1, 1, 'agregada a mano', 'reportada', 'tarde')"
-        )
+def test_crea_los_cuatro_roles_y_cinco_usuarios_con_la_contrasena_de_prueba():
+    servicio = ServicioDeUsuarios()
 
-    repetida = _cargar(config)
-    assert repetida.exit_code == 0, repetida.output
-    assert "no se cargó nada" in repetida.output
-    with sqlite3.connect(base) as db:
-        assert db.execute("SELECT count(*) FROM maquinas").fetchone()[0] == 18
-        assert db.execute("SELECT count(*) FROM incidencias").fetchone()[0] == 20
+    ids = correr(paso_01_usuarios._asegurar_usuarios(servicio))
 
-    reiniciada = _cargar(config, "--recreate", "--si")
-    assert reiniciada.exit_code == 0, reiniciada.output
-    with sqlite3.connect(base) as db:
-        assert db.execute("SELECT count(*) FROM maquinas").fetchone()[0] == 18
-        assert db.execute("SELECT count(*) FROM incidencias WHERE descripcion = 'agregada a mano'").fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM usuarios").fetchone()[0] == 5
-        hash_operario = db.execute(
-            "SELECT hash_contrasena FROM usuarios WHERE correo = 'operario@test'"
-        ).fetchone()[0]
-    assert verificar_contrasena("test", hash_operario)
+    assert servicio.roles == {
+        "operario_maquina", "empleado_mantenimiento", "encargado_mantenimiento", "gerencia_administracion",
+    }
+    assert len(ids) == len(servicio.creados) == 5
+    assert {u.contrasena for u in servicio.creados} == {paso_01_usuarios.CONTRASENA_DUMMY}
 
 
-def test_reutiliza_los_usuarios_de_preparar_demo(tmp_path):
-    config, base = _configurar(tmp_path)
-    contrasenas = "".join("Original1234\nOriginal1234\n" for _ in range(4))
-    demo = CliRunner().invoke(
-        gestionar_acceso, ["preparar-demo", "--config", str(config)], input=contrasenas
-    )
-    assert demo.exit_code == 0, demo.output
+def test_reutiliza_los_usuarios_existentes_sin_tocar_sus_contrasenas():
+    existentes = {correo: rol for _, rol, *_, correo in paso_01_usuarios.USUARIOS if correo != "operario2@test"}
+    servicio = ServicioDeUsuarios(existentes)
 
-    # Solo falta el segundo operario, que recibe la contraseña dummy.
-    resultado = _cargar(config)
+    ids = correr(paso_01_usuarios._asegurar_usuarios(servicio))
 
-    assert resultado.exit_code == 0, resultado.output
-    with sqlite3.connect(base) as db:
-        assert db.execute("SELECT count(*) FROM usuarios").fetchone()[0] == 5
-        hash_encargado = db.execute(
-            "SELECT hash_contrasena FROM usuarios WHERE correo = 'encargado@test'"
-        ).fetchone()[0]
-    assert verificar_contrasena("Original1234", hash_encargado)
+    assert [u.correo for u in servicio.creados] == ["operario2@test"]
+    assert servicio.usuarios["encargado@test"].contrasena == "previa"
+    assert ids["encargado"] == servicio.usuarios["encargado@test"].id
+
+
+def test_un_usuario_existente_con_otro_rol_se_rechaza():
+    servicio = ServicioDeUsuarios({"encargado@test": "operario_maquina"})
+
+    with pytest.raises(ValueError, match="encargado@test"):
+        correr(paso_01_usuarios._asegurar_usuarios(servicio))
+
+
+# --- Comando: no duplica y reinicia sin tocar usuarios -------------------------------------
+
+
+@pytest.fixture
+def ejecucion(monkeypatch):
+    """Reemplaza configuración, base y usuarios para correr _ejecutar en memoria."""
+    sesiones = []
+
+    def nueva_sesion(hay_datos):
+        sesion = SesionFalsa(resultado_scalar=18 if hay_datos else 0)
+        sesiones.append(sesion)
+        return sesion
+
+    async def sin_efecto():
+        return None
+
+    async def usuarios(_servicio):
+        return USUARIOS
+
+    def correr_con(hay_datos: bool, reiniciar: bool) -> str:
+        sesion = nueva_sesion(hay_datos)
+
+        class Contexto:
+            async def __aenter__(self):
+                return sesion
+
+            async def __aexit__(self, *_):
+                return False
+
+        monkeypatch.setattr(modulo_datos_prueba, "load_config", lambda *a, **k: SimpleNamespace(
+            database=SimpleNamespace(DB_TYPE="sqlite", DB_NAME=":memory:")))
+        monkeypatch.setattr(modulo_datos_prueba, "init_db", sin_efecto)
+        monkeypatch.setattr(modulo_datos_prueba, "dispose_db", sin_efecto)
+        monkeypatch.setattr(modulo_datos_prueba, "get_sessionmaker", lambda: lambda: Contexto())
+        monkeypatch.setattr(paso_01_usuarios, "_asegurar_usuarios", usuarios)
+        return correr(modulo_datos_prueba._ejecutar("dev", reiniciar))
+
+    return correr_con, sesiones
+
+
+def test_si_ya_hay_datos_no_carga_nada(ejecucion):
+    correr_con, sesiones = ejecucion
+
+    mensaje = correr_con(hay_datos=True, reiniciar=False)
+
+    assert "no se cargó nada" in mensaje
+    assert sesiones[0].agregados == [] and not sesiones[0].commit_hecho
+
+
+def test_reiniciar_borra_solo_el_dominio_y_vuelve_a_cargar(ejecucion):
+    correr_con, sesiones = ejecucion
+
+    mensaje = correr_con(hay_datos=True, reiniciar=True)
+
+    borradas = [sql(s)[0].split()[2] for s in sesiones[0].sentencias if sql(s)[0].startswith("DELETE")]
+    assert borradas == [clase.__tablename__ for clase in modulo_datos_prueba.TABLAS_DOMINIO]
+    assert not {"usuarios", "roles", "usuarios_x_roles"} & set(borradas)
+    assert "10 reparaciones" in mensaje
+    assert sesiones[0].commit_hecho

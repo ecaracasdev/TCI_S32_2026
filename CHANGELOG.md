@@ -10,6 +10,7 @@ Registro de cambios relevantes del proyecto. Formato basado en [Keep a Changelog
 
 ### Changed
 
+- Tests de reservas, uso (CUN-01), repuestos, datos de prueba y contrato pasan a ser unitarios (issue #122): ya no levantan la app con `TestClient` ni usan SQLite. El servicio se prueba con repositorios en memoria, las rutas se llaman como funciones (404, rollback ante un rechazo), los permisos se verifican sobre la dependencia de rol de cada ruta, y las reglas que viven en SQL (RN-01, RN-02, filtros y orden de los listados) sobre la sentencia compilada. Los datos de prueba se cargan contra una sesión en memoria y se verifica RN-06 y que toda clave foránea apunte a un registro cargado. Dobles compartidos en `tests/dobles.py`. Se comprobó con mutaciones (permiso de liberación, stock ignorado, rollback, condición de RN-01, umbral de RN-02, nulos en PATCH) que los tests fallan si se rompe la regla.
 - Numeración de los casos de uso por integrante: CUN-01 y CUN-02 (Elias), CUN-03 (Martin, `docs/caso-de-uso-cun03-aprobar-pedido.md`) y CUN-04 (Nicolás). "Registrar un repuesto" pasa de CUN-02 a **CUN-04** (`docs/negocio/casos-de-uso/cun-04-registrar-repuesto.md`) para no chocar con "Cargar stock recibido con ubicación", que queda como CUN-02.
 - `docker compose up` requiere un `.env` con `SECRET_KEY` y `CLAVE_JWT` (copiar `.env.example`). El compose activa el JWT local con `AUTOCONFIG_AUTH__JWT__HABILITADO=true`; `config.toml` ya no define `HABILITADO` (el valor por defecto sigue siendo `false`) porque el archivo gana sobre la variable.
 
