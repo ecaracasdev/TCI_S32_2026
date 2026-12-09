@@ -1,291 +1,315 @@
-"""Pruebas de reservas: RN-05 (reserva y liberación) y RN-10 (consumo en una transacción).
+"""Pruebas unitarias de reservas: RN-05 (reserva y liberación) y RN-10 (ejecución).
 
-Cada prueba arma sus propios datos para no depender del script de datos de prueba.
+Sin base de datos ni HTTP: el servicio usa un repositorio en memoria que aplica las mismas
+condiciones que las sentencias reales, las rutas se llaman como funciones y las reglas que
+viven en SQL se verifican sobre la sentencia compilada. Las transiciones concurrentes están
+en test_reservas_service.py y test_integracion_reservas_postgres.py (EC-03).
 """
 
-import sqlite3
-from pathlib import Path
+import importlib
+import json
+from collections import defaultdict
+from datetime import UTC, datetime
 
 import pytest
-from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from app import create_app
-from autenticacion_jwt import crear_hash_contrasena
-from utils import load_config, update_config
+from db.db_models.catalogo import RepuestoDb, UbicacionDb
+from db.db_models.reservas import ItemReservaDb, ReservaDb
+from db.db_models.stock import MovimientoStockDb
+from models.reserva_mdl import EjecutarReservaDto, ReservaCreateDto
+from repositories.reservas_repository import RepositorioReservas
+from services.reservas_service import ErrorReserva, ServicioReservas
+from tests.dobles import SesionFalsa, correr, roles_permitidos, ruta, sql, usuario
 
-CONTRASENA = "Prueba1234"
-ROLES = {
-    "operario": "operario_maquina",
-    "empleado": "empleado_mantenimiento",
-    "encargado": "encargado_mantenimiento",
-    "gerencia": "gerencia_administracion",
-}
-# (repuesto, ubicación, físico, reservado): cada prueba elige existencias con disponible suficiente.
-EXISTENCIAS = [(1, 1, 10, 0), (2, 2, 8, 0), (3, 1, 6, 2), (3, 2, 4, 0)]
+reservas_router = importlib.import_module("routers.reservas_router")
+
+EMPLEADO = 2
+ENCARGADO = 3
 
 
-def cargar_datos(base: Path) -> None:
-    """Datos propios de la prueba, independientes de datos_prueba.py."""
-    with sqlite3.connect(base) as db:
-        for numero, (nombre, rol) in enumerate(ROLES.items(), start=1):
-            db.execute("INSERT INTO roles (id, nombre) VALUES (?, ?)", (numero, rol))
-            db.execute(
-                "INSERT INTO usuarios (id, nombre, apellido, genero, correo, hash_contrasena, verificado)"
-                " VALUES (?, ?, 'Prueba', 'F', ?, ?, 1)",
-                (numero, nombre.title(), f"{nombre}@demo.invalid", crear_hash_contrasena(CONTRASENA)),
-            )
-            db.execute("INSERT INTO usuarios_x_roles (usuario_id, rol_id) VALUES (?, ?)", (numero, numero))
-        db.executemany(
-            "INSERT INTO ubicaciones (id, codigo) VALUES (?, ?)", [(1, "A-01-01"), (2, "B-02-02")]
+class RepositorioEnMemoria:
+    """Existencias por (repuesto, ubicación) con las condiciones de las sentencias reales."""
+
+    def __init__(self, existencias: dict[tuple[int, int], tuple[int, int]]):
+        self.existencias = {clave: list(valores) for clave, valores in existencias.items()}
+        self.repuestos = {r: RepuestoDb(id=r, codigo=f"REP-{r}", nombre=f"Repuesto {r}") for r, _ in existencias}
+        self.ubicaciones = {u: UbicacionDb(id=u, codigo=f"U-{u}") for _, u in existencias}
+        self.reservas: dict[int, ReservaDb] = {}
+        self.items: list[ItemReservaDb] = []
+        self.movimientos: list[MovimientoStockDb] = []
+        self.sesion = SesionFalsa()
+
+    def existencia(self, repuesto_id: int, ubicacion_id: int) -> tuple[int, int]:
+        return tuple(self.existencias[repuesto_id, ubicacion_id])
+
+    def tipos_de_movimiento(self) -> list[str]:
+        return [movimiento.tipo_movimiento for movimiento in self.movimientos]
+
+    async def obtener_repuesto(self, repuesto_id):
+        return self.repuestos.get(repuesto_id)
+
+    async def obtener_ubicacion(self, ubicacion_id):
+        return self.ubicaciones.get(ubicacion_id)
+
+    async def obtener_reserva(self, reserva_id):
+        return self.reservas.get(reserva_id)
+
+    async def guardar(self, entidad):
+        if isinstance(entidad, ReservaDb) and entidad.id is None:
+            entidad.id = len(self.reservas) + 1
+            self.reservas[entidad.id] = entidad
+        elif isinstance(entidad, ItemReservaDb) and entidad.id is None:
+            entidad.id = len(self.items) + 1
+            self.items.append(entidad)
+        elif isinstance(entidad, MovimientoStockDb):
+            self.movimientos.append(entidad)
+        return entidad
+
+    async def items_por_reserva(self, reserva_ids):
+        agrupados = defaultdict(list)
+        for item in self.items:
+            if item.reserva_id in reserva_ids:
+                agrupados[item.reserva_id].append(
+                    (item, self.repuestos[item.repuesto_id], self.ubicaciones[item.ubicacion_id])
+                )
+        return agrupados
+
+    def _ajustar(self, clave, condicion, fisico=0, reservado=0) -> bool:
+        if clave not in self.existencias or not condicion(*self.existencias[clave]):
+            return False
+        self.existencias[clave][0] += fisico
+        self.existencias[clave][1] += reservado
+        return True
+
+    async def reservar(self, repuesto_id, ubicacion_id, cantidad):
+        return self._ajustar((repuesto_id, ubicacion_id), lambda f, r: f - r >= cantidad, reservado=cantidad)
+
+    async def liberar(self, repuesto_id, ubicacion_id, cantidad):
+        return self._ajustar((repuesto_id, ubicacion_id), lambda f, r: r >= cantidad, reservado=-cantidad)
+
+    async def consumir(self, repuesto_id, ubicacion_id, cantidad):
+        return self._ajustar(
+            (repuesto_id, ubicacion_id), lambda f, r: r >= cantidad and f >= cantidad, fisico=-cantidad, reservado=-cantidad
         )
-        db.executemany(
-            "INSERT INTO repuestos (id, codigo, nombre, stock_minimo) VALUES (?, ?, ?, 2)",
-            [(1, "REP-1", "Rodamiento"), (2, "REP-2", "Filtro"), (3, "REP-3", "Correa")],
-        )
-        db.executemany(
-            "INSERT INTO repuestos_x_ubicaciones (repuesto_id, ubicacion_id, cantidad_fisica, cantidad_reservada)"
-            " VALUES (?, ?, ?, ?)",
-            EXISTENCIAS,
-        )
 
+    async def cambiar_estado(self, reserva_id, desde, hacia, **valores):
+        reserva = self.reservas[reserva_id]
+        if reserva.estado != desde:
+            return False
+        reserva.estado = hacia
+        for campo, valor in valores.items():
+            setattr(reserva, campo, valor)
+        return True
 
-@pytest.fixture
-def entorno(tmp_path: Path):
-    base = tmp_path / "reservas.sqlite3"
-    configuracion = load_config(reload=True)
-    jwt = configuracion.auth.JWT.model_copy(update={"HABILITADO": True})
-    app = create_app(
-        cfg=update_config(
-            {
-                "database": {"DB_NAME": base.as_posix()},
-                "auth": configuracion.auth.model_copy(update={"JWT": jwt}),
-                "secrets": {"CLAVE_JWT": "x" * 64},
-            }
-        )
-    )
-    with TestClient(app) as client:
-        cargar_datos(base)
-        yield client, base
-    load_config(reload=True)
-
-
-def sesion(client: TestClient, correo: str) -> dict:
-    respuesta = client.post(
-        "/auth/token",
-        data={"username": correo, "password": CONTRASENA, "grant_type": "password"},
-    )
-    assert respuesta.status_code == 200, respuesta.text
-    return {"Authorization": f"Bearer {respuesta.json()['access_token']}"}
-
-
-def existencias_libres(base: Path, minimo: int, cuantas: int) -> list[tuple[int, int, int]]:
-    """Existencias con al menos `minimo` unidades disponibles: (repuesto, ubicación, disponible)."""
-    with sqlite3.connect(base) as db:
-        filas = db.execute(
-            "SELECT repuesto_id, ubicacion_id, cantidad_fisica - cantidad_reservada FROM repuestos_x_ubicaciones"
-            " WHERE cantidad_fisica - cantidad_reservada >= ? ORDER BY repuesto_id, ubicacion_id",
-            (minimo,),
-        ).fetchall()
-    assert len(filas) >= cuantas
-    return filas[:cuantas]
-
-
-def existencia(base: Path, repuesto_id: int, ubicacion_id: int) -> tuple[int, int]:
-    """(físico, reservado) de una existencia."""
-    with sqlite3.connect(base) as db:
-        return db.execute(
-            "SELECT cantidad_fisica, cantidad_reservada FROM repuestos_x_ubicaciones"
-            " WHERE repuesto_id = ? AND ubicacion_id = ?",
-            (repuesto_id, ubicacion_id),
-        ).fetchone()
-
-
-def movimientos(base: Path, tipo: str) -> int:
-    with sqlite3.connect(base) as db:
-        return db.execute("SELECT count(*) FROM movimientos_stock WHERE tipo_movimiento = ?", (tipo,)).fetchone()[0]
+    async def refrescar(self, entidad):
+        return entidad
 
 
 def nueva(*partidas: tuple[int, int, int]) -> dict:
     return {
         "titulo": "Preventivo de prueba",
         "motivo": "Cambio programado.",
-        "planificada_para": "2026-12-01T08:00:00Z",
+        "planificada_para": datetime(2026, 12, 1, 8, tzinfo=UTC),
         "items": [{"repuesto_id": r, "ubicacion_id": u, "cantidad": c} for r, u, c in partidas],
     }
 
 
-def test_rn05_la_reserva_aparta_stock_y_no_supera_el_disponible(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    (repuesto, ubicacion, disponible), = existencias_libres(base, 2, 1)
-    fisico, reservado = existencia(base, repuesto, ubicacion)
-    disponible_api = client.get(f"/api/v0/repuestos/{repuesto}", headers=empleado).json()["stock_disponible_total"]
+def preparar(existencias=None):
+    repositorio = RepositorioEnMemoria(existencias or {(1, 1): (10, 0), (2, 2): (8, 0), (3, 1): (6, 2)})
+    return repositorio, ServicioReservas(repositorio)
 
-    creada = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, disponible)))
 
-    assert creada.status_code == 201, creada.text
-    cuerpo = creada.json()
-    assert cuerpo["estado"] == "activa"
-    assert [(i["repuesto"]["id"], i["ubicacion"]["id"], i["cantidad"], i["cantidad_consumida"]) for i in cuerpo["items"]] == [
-        (repuesto, ubicacion, disponible, 0)
+def cuerpo(respuesta) -> dict:
+    return json.loads(respuesta.body)
+
+
+# --- RN-05: crear una reserva ---------------------------------------------------------------
+
+
+def test_rn05_la_reserva_aparta_stock_y_registra_el_movimiento():
+    repositorio, servicio = preparar()
+
+    creada = correr(servicio.crear(nueva((1, 1, 4)), EMPLEADO))
+
+    assert creada.estado == "activa"
+    assert creada.creada_por_usuario_id == EMPLEADO
+    assert [(i.repuesto.id, i.ubicacion.id, i.cantidad, i.cantidad_consumida) for i in creada.items] == [(1, 1, 4, 0)]
+    assert repositorio.existencia(1, 1) == (10, 4)
+    assert repositorio.tipos_de_movimiento() == ["reserva"]
+    assert repositorio.movimientos[0].variacion_reservada == 4
+    assert repositorio.movimientos[0].variacion_fisica == 0
+
+
+def test_rn05_lo_reservado_ya_no_esta_disponible():
+    repositorio, servicio = preparar({(3, 1): (6, 2)})
+
+    correr(servicio.crear(nueva((3, 1, 4)), EMPLEADO))
+    with pytest.raises(ErrorReserva) as rechazo:
+        correr(servicio.crear(nueva((3, 1, 1)), EMPLEADO))
+
+    assert (rechazo.value.codigo_http, rechazo.value.codigo) == (409, "stock_insuficiente")
+    assert repositorio.existencia(3, 1) == (6, 6)
+
+
+def test_rn05_la_sentencia_de_reserva_compara_contra_el_disponible():
+    sesion = SesionFalsa()
+
+    correr(RepositorioReservas(sesion).reservar(1, 2, 3))
+
+    texto, parametros = sql(sesion.sentencias[0])
+    assert "cantidad_fisica - repuestos_x_ubicaciones.cantidad_reservada >=" in texto
+    assert "SET cantidad_reservada=(repuestos_x_ubicaciones.cantidad_reservada +" in texto
+    assert {parametros["repuesto_id_1"], parametros["ubicacion_id_1"]} == {1, 2}
+
+
+def test_rn05_si_una_partida_no_alcanza_el_router_deshace_toda_la_reserva():
+    repositorio, servicio = preparar({(1, 1): (10, 0), (2, 2): (1, 0)})
+
+    respuesta = correr(reservas_router.crear_reserva(
+        datos=ReservaCreateDto(**nueva((1, 1, 1), (2, 2, 2))), usuario=usuario(id=EMPLEADO), servicio=servicio
+    ))
+
+    assert respuesta.status_code == 409
+    assert cuerpo(respuesta)["codigo"] == "stock_insuficiente"
+    assert repositorio.sesion.rollback_hecho, "sin rollback quedaría reservada la primera partida"
+
+
+# --- RN-05: liberar (permisos) y RN-10: ejecutar --------------------------------------------
+
+
+def test_rn05_solo_el_encargado_libera():
+    liberacion = ruta(reservas_router.router, "POST", "/api/v0/reservas/{reserva_id}/liberacion")
+    assert roles_permitidos(liberacion) == {"encargado_mantenimiento"}
+
+
+def test_rn10_ejecutar_descuenta_lo_consumido_y_libera_el_resto_de_cada_partida():
+    repositorio, servicio = preparar()
+    reserva = correr(servicio.crear(nueva((1, 1, 3), (2, 2, 2)), EMPLEADO))
+    item1, item2 = (item.id for item in reserva.items)
+
+    ejecutada = correr(servicio.ejecutar(
+        repositorio.reservas[reserva.id], [{"item_reserva_id": item1, "cantidad_consumida": 2}], EMPLEADO
+    ))
+
+    assert ejecutada.estado == "ejecutada"
+    assert ejecutada.ejecutada_en is not None
+    assert {i.id: i.cantidad_consumida for i in ejecutada.items} == {item1: 2, item2: 0}
+    assert repositorio.existencia(1, 1) == (8, 0)
+    assert repositorio.existencia(2, 2) == (8, 0)
+    assert repositorio.tipos_de_movimiento() == ["reserva", "reserva", "consumo", "liberacion", "liberacion"]
+
+
+def test_rn10_si_falla_el_descuento_se_rechaza_y_el_router_deshace_todo():
+    repositorio, servicio = preparar()
+    reserva = correr(servicio.crear(nueva((1, 1, 2), (2, 2, 2)), EMPLEADO))
+    del repositorio.existencias[2, 2]  # el descuento de la segunda partida va a fallar
+    consumos = [{"item_reserva_id": item.id, "cantidad_consumida": 2} for item in reserva.items]
+
+    respuesta = correr(reservas_router.ejecutar_reserva(
+        reserva_id=reserva.id, datos=EjecutarReservaDto(items=consumos), usuario=usuario(id=EMPLEADO), servicio=servicio
+    ))
+
+    assert respuesta.status_code == 409
+    assert cuerpo(respuesta)["codigo"] == "existencia_inconsistente"
+    assert repositorio.sesion.rollback_hecho
+
+
+# --- Errores --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("partidas", "codigo_http", "codigo"),
+    [
+        (((99, 1, 1),), 404, "repuesto_inexistente"),
+        (((1, 99, 1),), 404, "ubicacion_inexistente"),
+        (((1, 1, 1), (1, 1, 1)), 422, "partida_duplicada"),
+    ],
+)
+def test_errores_al_crear_no_tocan_el_stock(partidas, codigo_http, codigo):
+    repositorio, servicio = preparar()
+
+    with pytest.raises(ErrorReserva) as rechazo:
+        correr(servicio.crear(nueva(*partidas), EMPLEADO))
+
+    assert (rechazo.value.codigo_http, rechazo.value.codigo) == (codigo_http, codigo)
+    assert repositorio.existencia(1, 1) == (10, 0)
+    assert repositorio.movimientos == []
+
+
+@pytest.mark.parametrize("cambio", [{"items": []}, {"items": [{"repuesto_id": 1, "ubicacion_id": 1, "cantidad": 0}]}])
+def test_la_reserva_exige_partidas_con_cantidad_positiva(cambio):
+    with pytest.raises(ValidationError):
+        ReservaCreateDto(**{**nueva((1, 1, 1)), **cambio})
+
+
+@pytest.mark.parametrize(
+    ("consumo", "codigo_http", "codigo"),
+    [
+        ({"cantidad_consumida": 3}, 409, "consumo_excedido"),
+        ({"item_reserva_id": 999, "cantidad_consumida": 1}, 404, "partida_inexistente"),
+    ],
+)
+def test_errores_al_ejecutar_dejan_la_reserva_activa(consumo, codigo_http, codigo):
+    repositorio, servicio = preparar()
+    reserva = correr(servicio.crear(nueva((1, 1, 2)), EMPLEADO))
+
+    with pytest.raises(ErrorReserva) as rechazo:
+        correr(servicio.ejecutar(
+            repositorio.reservas[reserva.id], [{"item_reserva_id": reserva.items[0].id, **consumo}], EMPLEADO
+        ))
+
+    assert (rechazo.value.codigo_http, rechazo.value.codigo) == (codigo_http, codigo)
+    assert repositorio.reservas[reserva.id].estado == "activa"
+
+
+def test_reserva_inexistente_responde_404_en_consulta_liberacion_y_ejecucion():
+    _, servicio = preparar()
+    encargado = usuario(id=ENCARGADO)
+    consumo = EjecutarReservaDto(items=[{"item_reserva_id": 1, "cantidad_consumida": 1}])
+
+    respuestas = [
+        correr(reservas_router.obtener_reserva(reserva_id=999, usuario=encargado, servicio=servicio)),
+        correr(reservas_router.liberar_reserva(reserva_id=999, usuario=encargado, servicio=servicio)),
+        correr(reservas_router.ejecutar_reserva(reserva_id=999, datos=consumo, usuario=encargado, servicio=servicio)),
     ]
-    assert existencia(base, repuesto, ubicacion) == (fisico, reservado + disponible)
-    assert client.get(f"/api/v0/repuestos/{repuesto}", headers=empleado).json()["stock_disponible_total"] == disponible_api - disponible
 
-    # Lo reservado ya no está disponible: una unidad más se rechaza sin tocar nada.
-    reservas_antes, reservas_mov = client.get("/api/v0/reservas", headers=empleado).json()["total"], movimientos(base, "reserva")
-    sin_stock = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 1)))
-    assert (sin_stock.status_code, sin_stock.json()["codigo"]) == (409, "stock_insuficiente")
-    assert existencia(base, repuesto, ubicacion) == (fisico, reservado + disponible)
-    assert client.get("/api/v0/reservas", headers=empleado).json()["total"] == reservas_antes
-    assert movimientos(base, "reserva") == reservas_mov
+    assert [(r.status_code, cuerpo(r)["codigo"]) for r in respuestas] == [(404, "reserva_inexistente")] * 3
 
 
-def test_rn05_si_una_partida_no_alcanza_no_se_reserva_ninguna(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    (r1, u1, _), (r2, u2, d2) = existencias_libres(base, 1, 2)
-    antes = existencia(base, r1, u1)
-
-    rechazo = client.post("/api/v0/reservas", headers=empleado, json=nueva((r1, u1, 1), (r2, u2, d2 + 1)))
-
-    assert (rechazo.status_code, rechazo.json()["codigo"]) == (409, "stock_insuficiente")
-    assert existencia(base, r1, u1) == antes
+# --- Listado y permisos ---------------------------------------------------------------------
 
 
-def test_rn05_solo_el_encargado_libera_la_reserva(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    encargado = sesion(client, "encargado@demo.invalid")
-    (repuesto, ubicacion, _), = existencias_libres(base, 2, 1)
-    antes = existencia(base, repuesto, ubicacion)
-    reserva = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 2))).json()
+def test_listado_filtra_por_estado_y_pagina_en_la_consulta():
+    sesion = SesionFalsa(resultado_scalar=7)
 
-    assert client.post(f"/api/v0/reservas/{reserva['id']}/liberacion", headers=empleado).status_code == 403
-    assert existencia(base, repuesto, ubicacion) == (antes[0], antes[1] + 2)
+    reservas, total = correr(RepositorioReservas(sesion).listar(10, 5, "liberada"))
 
-    liberadas_antes = movimientos(base, "liberacion")
-    liberada = client.post(f"/api/v0/reservas/{reserva['id']}/liberacion", headers=encargado)
-
-    assert liberada.status_code == 200, liberada.text
-    encargado_id = client.get("/auth/me", headers=encargado).json()["usuario_id"]
-    assert liberada.json()["estado"] == "liberada"
-    assert liberada.json()["autorizada_por_usuario_id"] == encargado_id
-    assert liberada.json()["liberada_en"] is not None
-    assert existencia(base, repuesto, ubicacion) == antes
-    assert movimientos(base, "liberacion") == liberadas_antes + 1
-
-    # Una reserva liberada ya no se libera ni se ejecuta.
-    otra_vez = client.post(f"/api/v0/reservas/{reserva['id']}/liberacion", headers=encargado)
-    assert (otra_vez.status_code, otra_vez.json()["codigo"]) == (409, "reserva_no_activa")
-    item = reserva["items"][0]["id"]
-    ejecutar = client.post(
-        f"/api/v0/reservas/{reserva['id']}/ejecucion",
-        headers=empleado,
-        json={"items": [{"item_reserva_id": item, "cantidad_consumida": 1}]},
-    )
-    assert (ejecutar.status_code, ejecutar.json()["codigo"]) == (409, "reserva_no_activa")
-    assert existencia(base, repuesto, ubicacion) == antes
+    conteo, pagina = (sql(sentencia) for sentencia in sesion.sentencias)
+    assert total == 7 and reservas == []
+    assert "WHERE reservas.estado =" in conteo[0] and conteo[1]["estado_1"] == "liberada"
+    assert "WHERE reservas.estado =" in pagina[0] and pagina[1]["estado_1"] == "liberada"
+    assert "ORDER BY reservas.planificada_para, reservas.id" in pagina[0]
+    assert (pagina[1]["param_1"], pagina[1]["param_2"]) == (5, 10)
 
 
-def test_rn10_ejecutar_descuenta_lo_consumido_y_libera_el_resto(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    (r1, u1, _), (r2, u2, _) = existencias_libres(base, 3, 2)
-    antes1, antes2 = existencia(base, r1, u1), existencia(base, r2, u2)
-    reserva = client.post("/api/v0/reservas", headers=empleado, json=nueva((r1, u1, 3), (r2, u2, 2))).json()
-    item1, item2 = (i["id"] for i in reserva["items"])
-    consumos, liberaciones = movimientos(base, "consumo"), movimientos(base, "liberacion")
+def test_listado_sin_estado_no_filtra():
+    sesion = SesionFalsa()
 
-    # Se usan 2 de las 3 unidades de la primera partida y nada de la segunda.
-    ejecutada = client.post(
-        f"/api/v0/reservas/{reserva['id']}/ejecucion",
-        headers=empleado,
-        json={"items": [{"item_reserva_id": item1, "cantidad_consumida": 2}]},
-    )
+    correr(RepositorioReservas(sesion).listar(0, 50, None))
 
-    assert ejecutada.status_code == 200, ejecutada.text
-    cuerpo = ejecutada.json()
-    assert cuerpo["estado"] == "ejecutada"
-    assert cuerpo["ejecutada_en"] is not None
-    assert {i["id"]: i["cantidad_consumida"] for i in cuerpo["items"]} == {item1: 2, item2: 0}
-    # El físico baja lo consumido y no queda nada reservado por esta reserva.
-    assert existencia(base, r1, u1) == (antes1[0] - 2, antes1[1])
-    assert existencia(base, r2, u2) == antes2
-    assert movimientos(base, "consumo") == consumos + 1
-    assert movimientos(base, "liberacion") == liberaciones + 2
+    assert all("WHERE" not in sql(sentencia)[0] for sentencia in sesion.sentencias)
 
 
-def test_rn10_si_falla_el_descuento_no_se_libera_ni_descuenta_nada(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    (r1, u1, _), (r2, u2, _) = existencias_libres(base, 2, 2)
-    reserva = client.post("/api/v0/reservas", headers=empleado, json=nueva((r1, u1, 2), (r2, u2, 2))).json()
-    item1, item2 = (i["id"] for i in reserva["items"])
-    reservada1 = existencia(base, r1, u1)
-    consumos = movimientos(base, "consumo")
-    # La existencia de la segunda partida desaparece: su descuento va a fallar
-    # después de haber descontado la primera.
-    with sqlite3.connect(base) as db:
-        db.execute("DELETE FROM repuestos_x_ubicaciones WHERE repuesto_id = ? AND ubicacion_id = ?", (r2, u2))
-
-    fallida = client.post(
-        f"/api/v0/reservas/{reserva['id']}/ejecucion",
-        headers=empleado,
-        json={"items": [{"item_reserva_id": item1, "cantidad_consumida": 2}, {"item_reserva_id": item2, "cantidad_consumida": 2}]},
-    )
-
-    assert (fallida.status_code, fallida.json()["codigo"]) == (409, "existencia_inconsistente")
-    assert existencia(base, r1, u1) == reservada1
-    assert movimientos(base, "consumo") == consumos
-    detalle = client.get(f"/api/v0/reservas/{reserva['id']}", headers=empleado).json()
-    assert detalle["estado"] == "activa"
-    assert [i["cantidad_consumida"] for i in detalle["items"]] == [0, 0]
-
-
-def test_errores_de_reserva(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    (repuesto, ubicacion, _), = existencias_libres(base, 2, 1)
-
-    assert client.post("/api/v0/reservas", headers=empleado, json=nueva((99999, ubicacion, 1))).json()["codigo"] == "repuesto_inexistente"
-    assert client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, 99999, 1))).json()["codigo"] == "ubicacion_inexistente"
-    duplicada = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 1), (repuesto, ubicacion, 1)))
-    assert (duplicada.status_code, duplicada.json()["codigo"]) == (422, "partida_duplicada")
-    assert client.post("/api/v0/reservas", headers=empleado, json={**nueva((repuesto, ubicacion, 1)), "items": []}).status_code == 422
-    assert client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 0))).status_code == 422
-    assert client.get("/api/v0/reservas/99999", headers=empleado).json()["codigo"] == "reserva_inexistente"
-
-    reserva = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 2))).json()
-    item = reserva["items"][0]["id"]
-    ruta = f"/api/v0/reservas/{reserva['id']}/ejecucion"
-    excedida = client.post(ruta, headers=empleado, json={"items": [{"item_reserva_id": item, "cantidad_consumida": 3}]})
-    assert (excedida.status_code, excedida.json()["codigo"]) == (409, "consumo_excedido")
-    ajena = client.post(ruta, headers=empleado, json={"items": [{"item_reserva_id": 99999, "cantidad_consumida": 1}]})
-    assert (ajena.status_code, ajena.json()["codigo"]) == (404, "partida_inexistente")
-    assert client.get(f"/api/v0/reservas/{reserva['id']}", headers=empleado).json()["estado"] == "activa"
-
-
-def test_listado_y_permisos(entorno):
-    client, base = entorno
-    empleado = sesion(client, "empleado@demo.invalid")
-    gerencia = sesion(client, "gerencia@demo.invalid")
-    operario = sesion(client, "operario@demo.invalid")
-    (repuesto, ubicacion, _), = existencias_libres(base, 2, 1)
-    client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 1)))
-    reserva = client.post("/api/v0/reservas", headers=empleado, json=nueva((repuesto, ubicacion, 1))).json()
-    client.post(f"/api/v0/reservas/{reserva['id']}/liberacion", headers=sesion(client, "encargado@demo.invalid"))
-
-    todas = client.get("/api/v0/reservas?limit=100", headers=gerencia).json()
-    assert todas["total"] == 2
-    liberadas = client.get("/api/v0/reservas?estado=liberada", headers=gerencia).json()
-    assert [r["id"] for r in liberadas["items"]] == [reserva["id"]]
-    activas = client.get("/api/v0/reservas?estado=activa", headers=gerencia).json()
-    assert activas["total"] == todas["total"] - 1
-    assert len(client.get("/api/v0/reservas?limit=1", headers=gerencia).json()["items"]) == 1
-
-    assert client.get("/api/v0/reservas").status_code == 401
-    assert client.post("/api/v0/reservas", json=nueva((repuesto, ubicacion, 1))).status_code == 401
-    assert client.get("/api/v0/reservas", headers=operario).status_code == 403
-    assert client.post("/api/v0/reservas", headers=gerencia, json=nueva((repuesto, ubicacion, 1))).status_code == 403
-    assert client.post("/api/v0/reservas", headers=operario, json=nueva((repuesto, ubicacion, 1))).status_code == 403
+@pytest.mark.parametrize(
+    ("metodo", "camino", "permitidos"),
+    [
+        ("GET", "/api/v0/reservas", {"empleado_mantenimiento", "encargado_mantenimiento", "gerencia_administracion"}),
+        ("GET", "/api/v0/reservas/{reserva_id}", {"empleado_mantenimiento", "encargado_mantenimiento", "gerencia_administracion"}),
+        ("POST", "/api/v0/reservas", {"empleado_mantenimiento", "encargado_mantenimiento"}),
+        ("POST", "/api/v0/reservas/{reserva_id}/ejecucion", {"empleado_mantenimiento", "encargado_mantenimiento"}),
+        ("POST", "/api/v0/reservas/{reserva_id}/liberacion", {"encargado_mantenimiento"}),
+    ],
+)
+def test_permisos_por_ruta(metodo, camino, permitidos):
+    assert roles_permitidos(ruta(reservas_router.router, metodo, camino)) == permitidos

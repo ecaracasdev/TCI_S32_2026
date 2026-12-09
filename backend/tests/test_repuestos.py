@@ -1,308 +1,330 @@
+"""Pruebas unitarias de repuestos, ubicaciones y autenticación de la API.
 
-"""Pruebas HTTP de repuestos y ubicaciones con base y tokens locales."""
+Sin base de datos ni HTTP: el servicio usa un repositorio en memoria, las rutas se llaman
+como funciones, las consultas se verifican compiladas y el middleware JWT se prueba con una
+solicitud falsa.
+"""
 
-import sqlite3
+import importlib
+import json
+from collections import defaultdict
 from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
+import pytest
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
-from app import create_app
 from autenticacion_jwt import crear_token_jwt
-from autorizacion_roles import obtener_usuario_actual
-from utils import load_config, update_config
+from autenticacion_middleware import AutenticacionJWTMiddleware
+from autorizacion_roles import obtener_usuario_actual, obtener_usuario_actual_opcional
+from db.db_models.catalogo import RepuestoDb, RepuestoXUbicacionDb, UbicacionDb
+from models.catalogo_mdl import RepuestoCreateDto, RepuestoUpdateDto, UbicacionCreateDto
+from repositories.repuestos_repository import RepositorioRepuestos
+from services.repuestos_service import ServicioRepuestos
+from tests.dobles import SesionFalsa, correr, roles_permitidos, ruta, sql, usuario
+from utils import load_config
+
+repuestos_router = importlib.import_module("routers.repuestos_router")
+
+LECTURA = {"empleado_mantenimiento", "encargado_mantenimiento", "gerencia_administracion"}
+ESCRITURA = {"empleado_mantenimiento", "encargado_mantenimiento"}
 
 
-def con_rol(app, rol: str) -> None:
-    app.dependency_overrides[obtener_usuario_actual] = lambda: SimpleNamespace(
-        roles=[SimpleNamespace(nombre=rol)]
-    )
+class RepositorioEnMemoria:
+    def __init__(self):
+        self.repuestos: dict[int, RepuestoDb] = {}
+        self.ubicaciones = {1: UbicacionDb(id=1, codigo="A-03-12"), 2: UbicacionDb(id=2, codigo="B-01-04")}
+        self.existencias: list[RepuestoXUbicacionDb] = []
+        self.sesion = SesionFalsa()
+        self.falla_al_guardar = False
+
+    async def guardar(self, entidad):
+        if self.falla_al_guardar:
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+        if isinstance(entidad, RepuestoDb) and entidad.id is None:
+            entidad.id = len(self.repuestos) + 1
+            self.repuestos[entidad.id] = entidad
+        if isinstance(entidad, UbicacionDb) and entidad.id is None:
+            entidad.id = len(self.ubicaciones) + 1
+        return entidad
+
+    async def obtener_repuesto(self, repuesto_id):
+        return self.repuestos.get(repuesto_id)
+
+    async def obtener_repuesto_por_codigo(self, codigo):
+        return next((r for r in self.repuestos.values() if r.codigo == codigo), None)
+
+    async def listar_repuestos(self, desplazamiento, limite, buscar):
+        todos = sorted(self.repuestos.values(), key=lambda r: r.id)
+        return todos[desplazamiento:desplazamiento + limite], len(todos)
+
+    async def stock_por_repuesto(self, repuesto_ids):
+        stock = defaultdict(list)
+        for existencia in self.existencias:
+            if existencia.repuesto_id in repuesto_ids:
+                stock[existencia.repuesto_id].append((existencia, self.ubicaciones[existencia.ubicacion_id]))
+        return stock
+
+    async def listar_ubicaciones(self, desplazamiento, limite):
+        return list(self.ubicaciones.values()), len(self.ubicaciones)
 
 
-def test_repuestos_ubicaciones_y_stock(tmp_path):
-    """Prueba repuestos y ubicaciones utilizando roles simulados."""
-    configuracion = load_config(reload=True)
+def preparar():
+    repositorio = RepositorioEnMemoria()
+    return repositorio, ServicioRepuestos(repositorio)
 
-    jwt = configuracion.auth.JWT.model_copy(
-        update={"HABILITADO": False}
-    )
-    auth = configuracion.auth.model_copy(update={"JWT": jwt})
 
-    cfg = update_config({
-        "database": {
-            "DB_NAME": (tmp_path / "repuestos.sqlite3").as_posix()
-        },
-        "auth": auth,
+def con_repuesto(repositorio, servicio, **datos):
+    return correr(servicio.crear({"codigo": "REP-142", "nombre": "Rodamiento 6205", "descripcion": "Sellado",
+                                  "stock_minimo": 5, **datos}))
+
+
+def cuerpo(respuesta) -> dict:
+    return json.loads(respuesta.body)
+
+
+# --- Repuestos ------------------------------------------------------------------------------
+
+
+def test_un_repuesto_nuevo_no_tiene_existencias():
+    repositorio, servicio = preparar()
+
+    creado = con_repuesto(repositorio, servicio)
+
+    assert (creado.codigo, creado.activo, creado.stock) == ("REP-142", True, [])
+    assert (creado.stock_fisico_total, creado.stock_reservado_total, creado.stock_disponible_total) == (0, 0, 0)
+
+
+def test_el_detalle_suma_las_existencias_y_calcula_el_disponible():
+    repositorio, servicio = preparar()
+    creado = con_repuesto(repositorio, servicio)
+    repositorio.existencias = [
+        RepuestoXUbicacionDb(repuesto_id=creado.id, ubicacion_id=1, cantidad_fisica=7, cantidad_reservada=2),
+        RepuestoXUbicacionDb(repuesto_id=creado.id, ubicacion_id=2, cantidad_fisica=3, cantidad_reservada=0),
+    ]
+
+    detalle = correr(servicio.serializar([repositorio.repuestos[creado.id]]))[0]
+
+    assert [s.ubicacion.codigo for s in detalle.stock] == ["A-03-12", "B-01-04"]
+    assert [s.cantidad_disponible for s in detalle.stock] == [5, 3]
+    assert (detalle.stock_fisico_total, detalle.stock_reservado_total, detalle.stock_disponible_total) == (10, 2, 8)
+
+
+def test_el_stock_de_cada_repuesto_se_ordena_por_codigo_de_ubicacion():
+    sesion = SesionFalsa()
+
+    correr(RepositorioRepuestos(sesion).stock_por_repuesto([1]))
+
+    assert sql(sesion.sentencias[0])[0].endswith("ORDER BY ubicaciones.codigo")
+
+
+def test_el_listado_pagina_y_devuelve_el_total():
+    repositorio, servicio = preparar()
+    con_repuesto(repositorio, servicio)
+    con_repuesto(repositorio, servicio, codigo="REP-087", nombre="Filtro de aceite", descripcion=None, stock_minimo=0)
+
+    pagina = correr(servicio.listar(0, 1, None))
+
+    assert (pagina["total"], len(pagina["items"]), pagina["limit"], pagina["offset"]) == (2, 1, 1, 0)
+
+
+def test_la_busqueda_filtra_por_nombre_descripcion_o_codigo_sin_distinguir_mayusculas():
+    sesion = SesionFalsa()
+
+    correr(RepositorioRepuestos(sesion).listar_repuestos(0, 1, "  Filtro "))
+
+    for sentencia in sesion.sentencias:
+        texto, parametros = sql(sentencia)
+        assert "repuestos.nombre ILIKE" in texto
+        assert "repuestos.descripcion ILIKE" in texto
+        assert "repuestos.codigo ILIKE" in texto
+        assert set(v for k, v in parametros.items() if k.startswith(("nombre", "descripcion", "codigo"))) == {"%Filtro%"}
+
+
+def test_sin_busqueda_no_filtra():
+    sesion = SesionFalsa()
+
+    correr(RepositorioRepuestos(sesion).listar_repuestos(0, 50, "   "))
+
+    assert all("WHERE" not in sql(sentencia)[0] for sentencia in sesion.sentencias)
+
+
+def test_actualizar_aplica_solo_los_campos_enviados_y_marca_la_fecha():
+    repositorio, servicio = preparar()
+    creado = con_repuesto(repositorio, servicio)
+
+    editado = correr(servicio.actualizar(repositorio.repuestos[creado.id], {"stock_minimo": 9, "activo": False}))
+
+    assert (editado.stock_minimo, editado.activo, editado.nombre) == (9, False, "Rodamiento 6205")
+    assert editado.actualizado_en is not None
+
+
+def test_un_campo_obligatorio_en_nulo_se_rechaza_sin_guardar():
+    repositorio, servicio = preparar()
+    creado = con_repuesto(repositorio, servicio)
+
+    respuesta = correr(repuestos_router.actualizar_repuesto(
+        repuesto_id=creado.id, datos=RepuestoUpdateDto(nombre=None), usuario=usuario(), servicio=servicio
+    ))
+
+    assert (respuesta.status_code, cuerpo(respuesta)["codigo"]) == (422, "valor_invalido")
+    assert repositorio.repuestos[creado.id].nombre == "Rodamiento 6205"
+
+
+@pytest.mark.parametrize("operacion", ["crear", "actualizar"])
+def test_codigo_duplicado_responde_409_y_deshace(operacion):
+    repositorio, servicio = preparar()
+    creado = con_repuesto(repositorio, servicio)
+    repositorio.falla_al_guardar = True
+
+    if operacion == "crear":
+        respuesta = correr(repuestos_router.crear_repuesto(
+            datos=RepuestoCreateDto(codigo="REP-142", nombre="Otro", stock_minimo=0), usuario=usuario(), servicio=servicio
+        ))
+    else:
+        respuesta = correr(repuestos_router.actualizar_repuesto(
+            repuesto_id=creado.id, datos=RepuestoUpdateDto(codigo="REP-142"), usuario=usuario(), servicio=servicio
+        ))
+
+    assert (respuesta.status_code, cuerpo(respuesta)["codigo"]) == (409, "duplicado")
+    assert repositorio.sesion.rollback_hecho
+
+
+def test_repuesto_inexistente_responde_404():
+    repositorio, servicio = preparar()
+    con_repuesto(repositorio, servicio)
+
+    respuestas = [
+        correr(repuestos_router.buscar_repuesto_por_codigo(codigo="NO-EXISTE", usuario=usuario(), servicio=servicio)),
+        correr(repuestos_router.obtener_repuesto(repuesto_id=999, usuario=usuario(), servicio=servicio)),
+        correr(repuestos_router.actualizar_repuesto(
+            repuesto_id=999, datos=RepuestoUpdateDto(nombre="x"), usuario=usuario(), servicio=servicio)),
+    ]
+
+    assert [(r.status_code, cuerpo(r)["codigo"]) for r in respuestas] == [(404, "repuesto_inexistente")] * 3
+    encontrado = correr(repuestos_router.buscar_repuesto_por_codigo(codigo="REP-142", usuario=usuario(), servicio=servicio))
+    assert encontrado.id == 1
+
+
+# --- Ubicaciones ----------------------------------------------------------------------------
+
+
+def test_crear_ubicacion_activa_y_rechazar_codigo_duplicado():
+    repositorio, servicio = preparar()
+
+    creada = correr(repuestos_router.crear_ubicacion(
+        datos=UbicacionCreateDto(codigo="C-02-11", descripcion="Estante C"), usuario=usuario(), servicio=servicio
+    ))
+    assert (creada.codigo, creada.activo) == ("C-02-11", True)
+
+    repositorio.falla_al_guardar = True
+    duplicada = correr(repuestos_router.crear_ubicacion(
+        datos=UbicacionCreateDto(codigo="C-02-11"), usuario=usuario(), servicio=servicio
+    ))
+    assert (duplicada.status_code, cuerpo(duplicada)["codigo"]) == (409, "duplicado")
+    assert repositorio.sesion.rollback_hecho
+
+
+def test_listar_ubicaciones_devuelve_la_pagina():
+    _, servicio = preparar()
+
+    pagina = correr(repuestos_router.listar_ubicaciones(offset=0, limit=50, usuario=usuario(), servicio=servicio))
+
+    assert (pagina["total"], [u.codigo for u in pagina["items"]]) == (2, ["A-03-12", "B-01-04"])
+
+
+# --- Permisos y autenticación ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("metodo", "camino", "permitidos"),
+    [
+        ("GET", "/api/v0/repuestos", LECTURA),
+        ("GET", "/api/v0/repuestos/{repuesto_id}", LECTURA),
+        ("GET", "/api/v0/repuestos/codigo/{codigo}", LECTURA),
+        ("GET", "/api/v0/ubicaciones", LECTURA),
+        ("POST", "/api/v0/repuestos", {"encargado_mantenimiento"}),
+        ("PATCH", "/api/v0/repuestos/{repuesto_id}", ESCRITURA),
+        ("POST", "/api/v0/ubicaciones", ESCRITURA),
+    ],
+)
+def test_permisos_por_ruta(metodo, camino, permitidos):
+    assert roles_permitidos(ruta(repuestos_router.router, metodo, camino)) == permitidos
+
+
+def test_sin_usuario_autenticado_responde_401():
+    with pytest.raises(HTTPException) as rechazo:
+        correr(obtener_usuario_actual(usuario=None))
+    assert rechazo.value.status_code == 401
+
+
+@pytest.fixture
+def configuracion_jwt():
+    base = load_config(reload=True)
+    yield base.model_copy(update={
+        "auth": base.auth.model_copy(update={"JWT": base.auth.JWT.model_copy(update={"HABILITADO": True})}),
+        "secrets": base.secrets.model_copy(update={"CLAVE_JWT": "x" * 64}),
     })
-
-    app = create_app(cfg=cfg)
-    con_rol(app, "empleado_mantenimiento")
-
-    with TestClient(app) as client:
-        estante = client.post(
-            "/api/v0/ubicaciones",
-            json={
-                "codigo": "A-03-12",
-                "descripcion": "Estante A",
-            },
-        )
-        assert estante.status_code == 201
-        assert estante.json()["activo"] is True
-
-        duplicada = client.post(
-            "/api/v0/ubicaciones",
-            json={"codigo": "A-03-12"},
-        )
-        assert duplicada.json()["codigo"] == "duplicado"
-
-        client.post(
-            "/api/v0/ubicaciones",
-            json={"codigo": "B-01-04"},
-        )
-
-        assert client.get("/api/v0/ubicaciones").json()["total"] == 2
-
-        con_rol(app, "encargado_mantenimiento")
-        creado = client.post(
-            "/api/v0/repuestos",
-            json={
-                "codigo": "REP-142",
-                "nombre": "Rodamiento 6205",
-                "descripcion": "Sellado",
-                "stock_minimo": 5,
-            },
-        )
-        assert creado.status_code == 201, creado.text
-        assert creado.json()["stock"] == []
-        assert creado.json()["stock_disponible_total"] == 0
-
-        client.post(
-            "/api/v0/repuestos",
-            json={
-                "codigo": "REP-087",
-                "nombre": "Filtro de aceite",
-                "stock_minimo": 0,
-            },
-        )
-
-        duplicado = client.post(
-            "/api/v0/repuestos",
-            json={
-                "codigo": "REP-142",
-                "nombre": "Otro",
-                "stock_minimo": 0,
-            },
-        )
-        assert duplicado.status_code == 409
-        assert duplicado.json()["codigo"] == "duplicado"
-
-        con_rol(app, "empleado_mantenimiento")
-
-        # Las existencias se insertan directamente porque las recepciones
-        # están fuera del alcance de estas pruebas.
-        ruta = tmp_path / "repuestos.sqlite3"
-
-        with sqlite3.connect(ruta) as db:
-            db.execute(
-                """
-                INSERT INTO repuestos_x_ubicaciones
-                    (repuesto_id, ubicacion_id,
-                     cantidad_fisica, cantidad_reservada)
-                VALUES
-                    (1, 1, 7, 2),
-                    (1, 2, 3, 0)
-                """
-            )
-
-        detalle = client.get("/api/v0/repuestos/1").json()
-
-        assert [
-            stock["ubicacion"]["codigo"]
-            for stock in detalle["stock"]
-        ] == ["A-03-12", "B-01-04"]
-
-        assert detalle["stock"][0]["cantidad_disponible"] == 5
-
-        assert (
-            detalle["stock_fisico_total"],
-            detalle["stock_reservado_total"],
-        ) == (10, 2)
-
-        assert detalle["stock_disponible_total"] == 8
-
-        pagina = client.get("/api/v0/repuestos?limit=1").json()
-
-        assert (
-            pagina["total"],
-            len(pagina["items"]),
-            pagina["limit"],
-        ) == (2, 1, 1)
-
-        assert (
-            client.get("/api/v0/repuestos?buscar=filtro")
-            .json()["items"][0]["codigo"]
-            == "REP-087"
-        )
-
-        assert (
-            client.get("/api/v0/repuestos?buscar=sellado")
-            .json()["total"]
-            == 1
-        )
-
-        assert (
-            client.get("/api/v0/repuestos?buscar=rep-")
-            .json()["total"]
-            == 2
-        )
-
-        assert (
-            client.get("/api/v0/repuestos/codigo/REP-142")
-            .json()["id"]
-            == 1
-        )
-
-        assert (
-            client.get("/api/v0/repuestos/codigo/NO-EXISTE")
-            .json()["codigo"]
-            == "repuesto_inexistente"
-        )
-
-        assert client.get("/api/v0/repuestos/999").status_code == 404
-
-        editado = client.patch(
-            "/api/v0/repuestos/1",
-            json={"stock_minimo": 9, "activo": False},
-        )
-        assert editado.status_code == 200
-
-        assert (
-            editado.json()["stock_minimo"],
-            editado.json()["activo"],
-        ) == (9, False)
-
-        assert editado.json()["actualizado_en"] is not None
-        assert editado.json()["nombre"] == "Rodamiento 6205"
-
-        assert client.patch(
-            "/api/v0/repuestos/1",
-            json={"nombre": None},
-        ).status_code == 422
-
-        assert client.patch(
-            "/api/v0/repuestos/2",
-            json={"codigo": "REP-142"},
-        ).status_code == 409
-
-        assert client.patch(
-            "/api/v0/repuestos/999",
-            json={"nombre": "x"},
-        ).status_code == 404
-
-        con_rol(app, "gerencia_administracion")
-
-        assert client.get("/api/v0/repuestos").status_code == 200
-
-        assert client.post(
-            "/api/v0/ubicaciones",
-            json={"codigo": "Z-1"},
-        ).status_code == 403
-
-        assert client.patch(
-            "/api/v0/repuestos/1",
-            json={"nombre": "x"},
-        ).status_code == 403
-
-        con_rol(app, "encargado_mantenimiento")
-
-        assert client.post(
-            "/api/v0/ubicaciones",
-            json={"codigo": "C-02-11"},
-        ).status_code == 201
-
-        con_rol(app, "operario_maquina")
-
-        assert client.get("/api/v0/repuestos").status_code == 403
-        assert client.get("/api/v0/ubicaciones").status_code == 403
+    load_config(reload=True)
 
 
-def test_repuestos_exigen_token_y_rol_vigente(tmp_path):
-    """Comprueba autenticación JWT y autorización con roles persistidos."""
-    ruta = tmp_path / "seguridad.sqlite3"
-
-    configuracion = load_config(reload=True)
-
-    jwt = configuracion.auth.JWT.model_copy(
-        update={"HABILITADO": True}
+def solicitud(camino: str, token: str | None = None):
+    return SimpleNamespace(
+        method="GET", url=SimpleNamespace(path=camino), state=SimpleNamespace(),
+        headers={"Authorization": f"Bearer {token}"} if token else {},
     )
-    auth = configuracion.auth.model_copy(update={"JWT": jwt})
 
-    configuracion = update_config({
-        "database": {"DB_NAME": ruta.as_posix()},
-        "auth": auth,
-        "secrets": {"CLAVE_JWT": "x" * 64},
-    })
 
-    app = create_app(cfg=configuracion)
+def test_sin_token_la_api_responde_401_no_autorizado(configuracion_jwt):
+    middleware = AutenticacionJWTMiddleware(app=None, configuracion=configuracion_jwt)
+    siguiente = []
 
-    with TestClient(app) as client:
-        assert client.get("/api/v0/repuestos").status_code == 401
+    async def llamar_siguiente(request):
+        siguiente.append(request)
 
-        assert (
-            client.get("/api/v0/ubicaciones").json()["codigo"]
-            == "no_autorizado"
-        )
+    respuesta = correr(middleware.dispatch(solicitud("/api/v0/ubicaciones"), llamar_siguiente))
 
-        with sqlite3.connect(ruta) as db:
-            db.execute(
-                """
-                INSERT INTO usuarios
-                    (id, nombre, apellido, genero, correo,
-                     hash_contrasena, verificado)
-                VALUES
-                    (1, 'Ernesto', 'Demo', 'M',
-                     'empleado@example.invalid', 'hash', 0)
-                """
-            )
+    assert (respuesta.status_code, cuerpo(respuesta)["codigo"]) == (401, "no_autorizado")
+    assert siguiente == []
 
-            db.execute(
-                "INSERT INTO roles (id, nombre) "
-                "VALUES (1, 'empleado_mantenimiento')"
-            )
 
-            db.execute(
-                "INSERT INTO usuarios_x_roles (usuario_id, rol_id) "
-                "VALUES (1, 1)"
-            )
+def test_con_token_valido_se_guarda_solo_el_id_del_usuario(configuracion_jwt):
+    middleware = AutenticacionJWTMiddleware(app=None, configuracion=configuracion_jwt)
+    token, _ = crear_token_jwt(configuracion_jwt, 1, roles=["empleado_mantenimiento"])
+    pedido = solicitud("/api/v0/ubicaciones", token)
 
-        token, _ = crear_token_jwt(
-            configuracion,
-            1,
-            roles=["empleado_mantenimiento"],
-        )
+    async def llamar_siguiente(request):
+        return "siguiente"
 
-        cabecera = {"Authorization": f"Bearer {token}"}
+    assert correr(middleware.dispatch(pedido, llamar_siguiente)) == "siguiente"
+    assert vars(pedido.state) == {"usuario_id": 1}
 
-        respuesta = client.post(
-            "/api/v0/ubicaciones",
-            headers=cabecera,
-            json={"codigo": "A-01"},
-        )
-        assert respuesta.status_code == 201
 
-        assert (
-            client.get(
-                "/api/v0/ubicaciones",
-                headers=cabecera,
-            ).json()["total"]
-            == 1
-        )
+class SesionDeUsuarios:
+    def __init__(self, encontrado):
+        self.encontrado = encontrado
 
-        # Los roles se leen de la base en cada solicitud,
-        # no del token.
-        with sqlite3.connect(ruta) as db:
-            db.execute("DELETE FROM usuarios_x_roles")
+    async def execute(self, sentencia):
+        return SimpleNamespace(scalar_one_or_none=lambda: self.encontrado)
 
-        assert client.get(
-            "/api/v0/ubicaciones",
-            headers=cabecera,
-        ).status_code == 403
+
+def test_los_roles_se_leen_de_la_base_en_cada_solicitud_y_no_del_token():
+    pedido = SimpleNamespace(state=SimpleNamespace(usuario_id=1), headers={})
+    sin_roles = usuario(id=1)
+    escritura = repuestos_router.escritura
+
+    leido = correr(obtener_usuario_actual_opcional(request=pedido, sesion=SesionDeUsuarios(sin_roles)))
+
+    assert leido is sin_roles
+    with pytest.raises(HTTPException) as rechazo:
+        correr(escritura(usuario=leido))
+    assert rechazo.value.status_code == 403
+
+
+def test_si_el_usuario_del_token_ya_no_existe_responde_401():
+    pedido = SimpleNamespace(state=SimpleNamespace(usuario_id=1), headers={})
+
+    with pytest.raises(HTTPException) as rechazo:
+        correr(obtener_usuario_actual_opcional(request=pedido, sesion=SesionDeUsuarios(None)))
+
+    assert rechazo.value.status_code == 401
