@@ -13,7 +13,10 @@ from models.incidencia_mdl import (
     UsoRepuestoCreateDto,
     UsoRepuestoResponseDto,
 )
+from repositories.destinatarios_repository import RepositorioDestinatarios
 from repositories.reparaciones_repository import RepositorioReparaciones
+from services.avisos_service import Avisador
+from services.notificaciones import Notificador, obtener_notificador
 from services.reparaciones_service import ErrorReparacion, ServicioReparaciones
 
 router = APIRouter(prefix="/api/v0", tags=["Reparaciones"])
@@ -24,9 +27,11 @@ lectura = requiere_rol(
 )
 
 
-def obtener_servicio(sesion: AsyncSession = Depends(get_db)) -> ServicioReparaciones:
+def obtener_servicio(
+    sesion: AsyncSession = Depends(get_db), notificador: Notificador = Depends(obtener_notificador)
+) -> ServicioReparaciones:
     """Construye el servicio con la sesión de la solicitud."""
-    return ServicioReparaciones(RepositorioReparaciones(sesion))
+    return ServicioReparaciones(RepositorioReparaciones(sesion), Avisador(notificador, RepositorioDestinatarios(sesion)))
 
 
 def error(codigo_http: int, codigo: str, mensaje: str) -> JSONResponse:

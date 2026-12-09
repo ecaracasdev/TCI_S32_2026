@@ -8,7 +8,10 @@ from autorizacion_roles import requiere_rol
 from db.database import get_db
 from models.common_mdl import PaginaResponseDto
 from models.reserva_mdl import EjecutarReservaDto, ReservaCreateDto, ReservaResponseDto
+from repositories.destinatarios_repository import RepositorioDestinatarios
 from repositories.reservas_repository import RepositorioReservas
+from services.avisos_service import Avisador
+from services.notificaciones import Notificador, obtener_notificador
 from services.reservas_service import ErrorReserva, ServicioReservas
 
 router = APIRouter(prefix="/api/v0", tags=["Reservas"])
@@ -20,9 +23,11 @@ gestion = requiere_rol("empleado_mantenimiento", "encargado_mantenimiento")
 liberacion = requiere_rol("encargado_mantenimiento")
 
 
-def obtener_servicio(sesion: AsyncSession = Depends(get_db)) -> ServicioReservas:
+def obtener_servicio(
+    sesion: AsyncSession = Depends(get_db), notificador: Notificador = Depends(obtener_notificador)
+) -> ServicioReservas:
     """Construye el servicio con la sesión de la solicitud."""
-    return ServicioReservas(RepositorioReservas(sesion))
+    return ServicioReservas(RepositorioReservas(sesion), Avisador(notificador, RepositorioDestinatarios(sesion)))
 
 
 def error(codigo_http: int, codigo: str, mensaje: str) -> JSONResponse:

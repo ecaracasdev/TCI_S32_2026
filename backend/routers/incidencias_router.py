@@ -10,7 +10,10 @@ from db.database import get_db
 from db.db_models.incidencias import IncidenciaDb
 from models.incidencia_mdl import IncidenciaCreateDto, IncidenciaResponseDto
 from models.common_mdl import PaginaResponseDto
+from repositories.destinatarios_repository import RepositorioDestinatarios
 from repositories.incidencias_repository import RepositorioIncidencias
+from services.avisos_service import Avisador
+from services.notificaciones import Notificador, obtener_notificador
 from services.incidencias_service import ServicioIncidencias
 
 router = APIRouter(prefix="/api/v0", tags=["Incidencias"])
@@ -30,6 +33,7 @@ async def reportar_incidencia(
     datos: IncidenciaCreateDto,
     usuario=Depends(rol_reporte),
     servicio: ServicioIncidencias = Depends(obtener_servicio),
+    notificador: Notificador = Depends(obtener_notificador),
 ):
     """Registra una incidencia sobre una máquina e incluye fotos opcionales."""
     maquina = await servicio.repositorio.obtener_maquina_por_codigo(datos.maquina_codigo)
@@ -49,6 +53,9 @@ async def reportar_incidencia(
     )
 
     incidencia_guardada = await servicio.repositorio.guardar(nueva_incidencia, datos.fotos or [])
+    await Avisador(notificador, RepositorioDestinatarios(servicio.repositorio.sesion)).incidente_reportado(
+        incidencia_guardada, maquina.codigo
+    )
     return await servicio.serializar(incidencia_guardada)
 
 @router.get("/incidencias", response_model=PaginaResponseDto[IncidenciaResponseDto])

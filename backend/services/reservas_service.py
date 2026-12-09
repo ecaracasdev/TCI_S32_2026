@@ -12,6 +12,7 @@ from db.db_models.reservas import ItemReservaDb, ReservaDb
 from db.db_models.stock import MovimientoStockDb
 from models.reserva_mdl import ReservaResponseDto
 from repositories.reservas_repository import RepositorioReservas
+from services.avisos_service import Avisador
 
 ACTIVA, EJECUTADA, LIBERADA = "activa", "ejecutada", "liberada"
 
@@ -29,8 +30,9 @@ class ErrorReserva(Exception):
 class ServicioReservas:
     """Coordina la creación, consulta, liberación y ejecución de reservas."""
 
-    def __init__(self, repositorio: RepositorioReservas):
+    def __init__(self, repositorio: RepositorioReservas, avisos: Avisador | None = None):
         self.repositorio = repositorio
+        self.avisos = avisos
 
     async def serializar(self, reservas: list[ReservaDb]) -> list[ReservaResponseDto]:
         """Anida a cada reserva sus partidas con el repuesto y la ubicación."""
@@ -107,6 +109,8 @@ class ServicioReservas:
                 self._movimiento(item, "reserva", item.cantidad, usuario_id, f"Reserva {reserva.id}: {reserva.titulo}.",
                                  variacion_fisica=0, variacion_reservada=item.cantidad)
             )
+        if self.avisos:
+            await self.avisos.alertas_de_umbral(partida["repuesto_id"] for partida in partidas)
         return (await self.serializar([reserva]))[0]
 
     def _exigir_activa(self, reserva: ReservaDb) -> None:
@@ -146,13 +150,18 @@ class ServicioReservas:
         items = (await self.repositorio.items_por_reserva([reserva.id]))[reserva.id]
         for item, _, _ in items:
             await self._liberar_pendiente(item, usuario_id, f"Liberación de la reserva {reserva.id}.")
+        pendientes = [(repuesto.codigo, item.cantidad - item.cantidad_consumida) for item, repuesto, _ in items]
         reserva = await self.repositorio.refrescar(reserva)
+        if self.avisos:
+            await self.avisos.reserva_liberada(reserva, [p for p in pendientes if p[1]])
         return (await self.serializar([reserva]))[0]
 
     async def ejecutar(self, reserva: ReservaDb, consumos: list[dict], usuario_id: int) -> ReservaResponseDto:
         """RN-10: descuenta lo consumido del stock físico y libera el resto, todo en la misma transacción."""
         self._exigir_activa(reserva)
-        items = {item.id: item for item, _, _ in (await self.repositorio.items_por_reserva([reserva.id]))[reserva.id]}
+        filas = (await self.repositorio.items_por_reserva([reserva.id]))[reserva.id]
+        items = {item.id: item for item, _, _ in filas}
+        codigos = {item.id: repuesto.codigo for item, repuesto, _ in filas}
         por_item: dict[int, int] = {}
         for consumo in consumos:
             item_id = consumo["item_reserva_id"]
@@ -180,4 +189,9 @@ class ServicioReservas:
                 )
             await self._liberar_pendiente(item, usuario_id, motivo)
         reserva = await self.repositorio.refrescar(reserva)
+        if self.avisos:
+            for item_id, consumida in por_item.items():
+                if consumida:
+                    await self.avisos.cambio_de_parte(codigos[item_id], consumida, motivo)
+            await self.avisos.alertas_de_umbral(item.repuesto_id for item in items.values())
         return (await self.serializar([reserva]))[0]

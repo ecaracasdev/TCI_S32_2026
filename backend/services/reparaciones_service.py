@@ -19,6 +19,7 @@ from models.incidencia_mdl import (
     UsoRepuestoResponseDto,
 )
 from repositories.reparaciones_repository import RepositorioReparaciones
+from services.avisos_service import Avisador
 
 ESTADOS_PARA_TOMAR = ("reportada", "en_triage")
 EN_CURSO, COMPLETADA = "en_curso", "completada"
@@ -37,8 +38,9 @@ class ErrorReparacion(Exception):
 class ServicioReparaciones:
     """Coordina la toma, el registro de usos y la resolución de una reparación."""
 
-    def __init__(self, repositorio: RepositorioReparaciones):
+    def __init__(self, repositorio: RepositorioReparaciones, avisos: Avisador | None = None):
         self.repositorio = repositorio
+        self.avisos = avisos
 
     def _uso(self, uso: UsoRepuestoReparacionDb, repuesto) -> UsoRepuestoResponseDto:
         return UsoRepuestoResponseDto.model_validate({**uso.model_dump(), "repuesto": repuesto})
@@ -126,6 +128,11 @@ class ServicioReparaciones:
                 uso_repuesto_reparacion_id=uso.id,
             )
         )
+        if self.avisos:
+            await self.avisos.cambio_de_parte(
+                repuesto.codigo, cantidad, f"Reparación {reparacion.id} (incidencia {reparacion.incidencia_id})."
+            )
+            await self.avisos.alertas_de_umbral([repuesto.id])
         return self._uso(uso, repuesto)
 
     async def finalizar(self, reparacion: ReparacionDb, resumen: str, usuario_id: int) -> InformeResolucionResponseDto:
@@ -142,4 +149,6 @@ class ServicioReparaciones:
         incidencia.estado = "resuelta"
         incidencia.resuelta_en = ahora
         await self.repositorio.guardar(incidencia)
+        if self.avisos:
+            await self.avisos.informe_de_resolucion(incidencia.id, resumen, incidencia.reportada_por_usuario_id)
         return InformeResolucionResponseDto.model_validate(informe)
