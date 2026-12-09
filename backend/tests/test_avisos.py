@@ -1,6 +1,7 @@
 """Pruebas unitarias de RN-05 y RN-09: avisos con un notificador espía, sin DB ni app."""
 
 import asyncio
+import importlib
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -34,9 +35,24 @@ def avisador(**kw):
 class RepoReservaFalso:
     """Repositorio mínimo de una reserva con una partida de 5 unidades, 2 ya consumidas."""
 
-    def __init__(self):
+    def __init__(self, estado_en_base="activa"):
         self.sesion = None
         self.liberado = []
+        self.estado_en_base = estado_en_base
+        self.cambios = {}
+
+    async def cambiar_estado(self, reserva_id, desde, hacia, **valores):
+        if self.estado_en_base != desde:
+            return False
+        self.estado_en_base = hacia
+        self.cambios = valores
+        return True
+
+    async def refrescar(self, reserva):
+        reserva.estado = self.estado_en_base
+        for campo, valor in self.cambios.items():
+            setattr(reserva, campo, valor)
+        return reserva
 
     async def items_por_reserva(self, ids):
         item = SimpleNamespace(id=1, repuesto_id=1, ubicacion_id=1, cantidad=5, cantidad_consumida=2)
@@ -81,6 +97,17 @@ def test_liberacion_rechazada_no_avisa():
     assert espia.enviados == []
 
 
+def test_liberacion_que_pierde_la_transicion_concurrente_no_avisa():
+    espia, avisos = avisador()
+    repositorio = RepoReservaFalso(estado_en_base="liberada")
+    servicio = ServicioSinSerializar(repositorio, avisos)
+    with pytest.raises(ErrorReserva) as rechazo:
+        asyncio.run(servicio.liberar(reserva(), usuario_id=9))
+    assert rechazo.value.codigo == "reserva_no_activa"
+    assert repositorio.liberado == []
+    assert espia.enviados == []
+
+
 def test_alerta_de_umbral_cuando_disponible_es_igual_al_minimo():
     espia, avisos = avisador(disponible=2, minimo=2)
     asyncio.run(avisos.alertas_de_umbral([1, 1]))
@@ -116,3 +143,40 @@ def test_eventos_de_rn09_con_contenido_y_destinatario():
     assert "usuario8@demo.invalid" in por_evento["informe_de_resolucion"].destinatarios
     assert por_evento["informe_de_resolucion"].mensaje == "Se cambió el sello."
 
+
+
+def _usuario(*roles):
+    return SimpleNamespace(id=9, roles=[SimpleNamespace(nombre=rol) for rol in roles])
+
+
+def _dependencias(ruta):
+    pendientes, llamadas = list(ruta.dependant.dependencies), []
+    while pendientes:
+        dependencia = pendientes.pop()
+        llamadas.append(dependencia.call)
+        pendientes.extend(dependencia.dependencies)
+    return llamadas
+
+
+def test_liberar_como_empleado_da_403_antes_de_llegar_al_servicio_que_avisa():
+    from fastapi import HTTPException
+
+    reservas_router = importlib.import_module("routers.reservas_router")
+
+    ruta = next(r for r in reservas_router.router.routes if r.path == "/api/v0/reservas/{reserva_id}/liberacion")
+    assert reservas_router.liberacion in _dependencias(ruta)
+
+    with pytest.raises(HTTPException) as rechazo:
+        asyncio.run(reservas_router.liberacion(usuario=_usuario("empleado_mantenimiento")))
+    assert rechazo.value.status_code == 403
+
+    encargado = _usuario("encargado_mantenimiento")
+    assert asyncio.run(reservas_router.liberacion(usuario=encargado)) is encargado
+
+
+def test_el_servicio_de_reservas_avisa_por_el_notificador_inyectado():
+    reservas_router = importlib.import_module("routers.reservas_router")
+
+    espia = notificaciones.NotificadorFalso()
+    servicio = reservas_router.obtener_servicio(sesion=None, notificador=espia)
+    assert servicio.avisos.notificador is espia

@@ -99,6 +99,25 @@ class RepositorioReservas:
             cantidad_reservada=existencia.cantidad_reservada - cantidad,
         )
 
+    async def cambiar_estado(self, reserva_id: int, desde: str, hacia: str, **valores) -> bool:
+        """Cambia el estado solo si la reserva sigue en ``desde``, en una única sentencia.
+
+        La fila queda bloqueada hasta el fin de la transacción: otra solicitud sobre la misma
+        reserva espera y, al reevaluar la condición, no la encuentra en ``desde``.
+        """
+        resultado = await self.sesion.execute(
+            update(ReservaDb)
+            .where(ReservaDb.id == reserva_id, ReservaDb.estado == desde)
+            .values(estado=hacia, **valores)
+            .execution_options(synchronize_session=False)
+        )
+        return resultado.rowcount == 1
+
+    async def refrescar(self, entidad):
+        """Vuelve a leer la entidad desde la base dentro de la transacción."""
+        await self.sesion.refresh(entidad)
+        return entidad
+
     async def guardar(self, entidad):
         """Persiste los cambios dentro de la transacción de la solicitud."""
         self.sesion.add(entidad)

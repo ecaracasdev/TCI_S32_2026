@@ -115,6 +115,24 @@ python app.py -c dev -p 8080 -H 0.0.0.0 -d
 python app.py --no-logs
 ```
 
+## Tests
+
+```bash
+uv run pytest
+```
+
+La suite es unitaria. Los tests de integración puntuales (marcados `integracion`) necesitan
+PostgreSQL, porque prueban bloqueos y transacciones que un repositorio falso no reproduce; sin
+`TCI_TEST_POSTGRES_URL` se saltean. Para correrlos con un PostgreSQL descartable:
+
+```bash
+docker run -d --rm --name tci-test-pg -e POSTGRES_PASSWORD=pruebas -e POSTGRES_DB=tci_test -p 55432:5432 postgres:16-alpine
+TCI_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:pruebas@localhost:55432/tci_test uv run pytest -m integracion
+docker stop tci-test-pg
+```
+
+La base indicada se borra en cada test: no usar la de `docker compose`.
+
 ## Keycloak
 
 La integración de Keycloak está deshabilitada en el backend y no se registra su
@@ -242,6 +260,20 @@ uv run python gestionar_acceso.py reemplazar-roles 1 --rol encargado_mantenimien
 | `-R`, `--restrict-modules` | Lista de módulos a excluir del registro |
 
 ---
+
+## Contrato de la API: fuente de verdad
+
+**Manda el backend que corre** (`routers/`). Su Swagger se publica en `/docs` (y el JSON en `/openapi.json`), accesibles sin token.
+
+El contrato v0 es la **referencia de diseño** acordada antes de implementar y no se sirve en producción. Hay tres piezas y cada una tiene un rol distinto:
+
+| Pieza | Capa | Rol |
+|---|---|---|
+| `db/db_models/` | Tablas | Persistencia (SQLAlchemy/SQLModel). |
+| `models/*_mdl.py` | DTOs | Entrada y salida de la API; los comparten el backend y el contrato. |
+| `openapi_v0_contract.py` + `openapi_v0.py` | Contrato | Rutas declarativas sin lógica, usadas solo para generar `docs/spec/openapi-v0.json`. |
+
+Para que no diverjan, `tests/test_contrato_v0.py` compara las rutas: falla si el contrato declara una ruta que el backend no tiene, si el backend expone una que el contrato no declara, o si `docs/spec/openapi-v0.json` quedó desactualizado. Si cambiás rutas o DTOs, regenerá el JSON con `uv run export_openapi_v0.py`. Las rutas del contrato todavía sin implementar están listadas en `PENDIENTES_DE_IMPLEMENTAR` dentro del test.
 
 ## Estructura
 
