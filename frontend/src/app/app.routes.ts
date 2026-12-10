@@ -6,6 +6,7 @@ import {
   ROLES_CONSULTA_INCIDENCIAS,
   ROLES_CONSULTA_PEDIDOS,
   ROLES_GESTION_PEDIDOS,
+  ROLES_GESTION_RESERVAS,
   ROLES_LECTURA_PLANTA,
   ROLES_REPARACION,
   ROLES_REPORTE_INCIDENCIA,
@@ -30,6 +31,9 @@ import { RepuestosService } from './features/repuestos/repuestos.service';
 import { MockPedidosCompraService } from './features/pedidos-compra/mock-pedidos-compra.service';
 import { PedidosCompraHttpService } from './features/pedidos-compra/pedidos-compra.http.service';
 import { PedidosCompraService } from './features/pedidos-compra/pedidos-compra.service';
+import { MockReservasService } from './features/reservas/mock-reservas.service';
+import { ReservasHttpService } from './features/reservas/reservas.http.service';
+import { ReservasService } from './features/reservas/reservas.service';
 import { MaquinasHttpService } from './features/maquinas/maquinas.http.service';
 import { MockMaquinasService } from './features/maquinas/mock-maquinas.service';
 import { MaquinasService } from './features/maquinas/maquinas.service';
@@ -140,6 +144,47 @@ export const routes: Routes = [
           import('./features/reposicion-repuestos/reposicion-repuestos.page').then(
             (page) => page.ReposicionRepuestosPage,
           ),
+      },
+
+      {
+        path: 'reservas',
+        canActivate: [rolGuard(ROLES_LECTURA_PLANTA)],
+        providers: [
+          {
+            provide: ReservasService,
+            useFactory: () =>
+              environment.useMockData ? inject(MockReservasService) : inject(ReservasHttpService),
+          },
+          {
+            provide: RepuestosService,
+            useFactory: () =>
+              environment.useMockData ? inject(MockRepuestosService) : inject(RepuestosHttpService),
+          },
+        ],
+        children: [
+          {
+            path: '',
+            title: 'Reservas · TCI',
+            loadComponent: () =>
+              import('./features/reservas/reservas.page').then((page) => page.ReservasPage),
+          },
+          // Va antes que ':id': si no, 'nueva' se toma como el id del detalle.
+          {
+            path: 'nueva',
+            canActivate: [rolGuard(ROLES_GESTION_RESERVAS)],
+            title: 'Nueva reserva · TCI',
+            loadComponent: () =>
+              import('./features/reservas/reserva-nueva.page').then((page) => page.ReservaNuevaPage),
+          },
+          {
+            path: ':id',
+            title: 'Detalle de reserva · TCI',
+            loadComponent: () =>
+              import('./features/reservas/reserva-detalle.page').then(
+                (page) => page.ReservaDetallePage,
+              ),
+          },
+        ],
       },
 
       {
