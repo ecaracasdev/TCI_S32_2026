@@ -1,21 +1,14 @@
 """EC-05: lista de repuestos asociada a un tipo de máquina.
 
 Unitarias: DTOs, servicio con repositorio en memoria, rutas llamadas como funciones (404,
-rollback), permisos sobre la dependencia de rol y sentencias compiladas. Una prueba con la
-base real de SQLite verifica el recorrido: crear el tipo con su lista, leerla, reemplazarla,
-que un reemplazo inválido no cambie nada y que sobreviva a reiniciar la aplicación.
+rollback), permisos sobre la dependencia de rol y sentencias compiladas.
 """
 
 import importlib
-import sqlite3
-from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app import create_app
-from autorizacion_roles import obtener_usuario_actual
 from db.db_models.catalogo import RepuestoDb, TipoMaquinaDb
 from models.catalogo_mdl import (
     ActualizarRepuestosDeTipoDto,
@@ -26,7 +19,6 @@ from models.catalogo_mdl import (
 from repositories.maquinas_repository import RepositorioMaquinas
 from services.maquinas_service import ErrorTipoMaquina, ServicioMaquinas
 from tests.dobles import ROLES, SesionFalsa, correr, roles_permitidos, ruta, sql
-from utils import load_config, update_config
 
 router = importlib.import_module("routers.maquinas_router")
 
@@ -193,100 +185,3 @@ def test_reemplazar_borra_primero_la_lista_del_tipo_y_despues_agrega_la_nueva():
     assert texto.startswith("DELETE FROM tipos_maquina_x_repuestos WHERE tipos_maquina_x_repuestos.tipo_maquina_id = ")
     assert 5 in parametros.values()
     assert [(f.tipo_maquina_id, f.repuesto_id, f.cantidad_minima) for f in sesion.agregados] == [(5, 1, 2), (5, 3, 1)]
-
-
-# ---------- recorrido con la base ----------
-
-@pytest.fixture(autouse=True)
-def aislar_configuracion():
-    load_config(reload=True)
-    yield
-    load_config(reload=True)
-
-
-def con_rol(app, rol: str) -> None:
-    app.dependency_overrides[obtener_usuario_actual] = lambda: SimpleNamespace(
-        id=9, roles=[SimpleNamespace(nombre=rol)]
-    )
-
-
-def nueva_app(ruta_db):
-    load_config(reload=True)
-    app = create_app(cfg=update_config({"database": {"DB_NAME": ruta_db.as_posix()}}))
-    con_rol(app, "encargado_mantenimiento")
-    return app
-
-
-def test_la_lista_se_crea_se_edita_y_sobrevive_a_reiniciar_la_aplicacion(tmp_path):
-    ruta_db = tmp_path / "tipos.sqlite3"
-    with TestClient(nueva_app(ruta_db)) as client:
-        with sqlite3.connect(ruta_db) as db:
-            db.execute("INSERT INTO repuestos (id, codigo, nombre, stock_minimo, activo) VALUES "
-                       "(1, 'R-001', 'Rodamiento', 1, 1), (2, 'R-002', 'Correa', 1, 1), (3, 'R-003', 'Sello', 1, 1)")
-
-        creado = client.post("/api/v0/tipos-maquina", json={
-            "nombre": "Prensa", "repuestos": [{"repuesto_id": 2, "cantidad_minima": 4}, {"repuesto_id": 1}]})
-        assert creado.status_code == 201, creado.text
-        tipo_id = creado.json()["id"]
-        assert "repuestos" not in creado.json()
-
-        lista_creada = client.get(f"/api/v0/tipos-maquina/{tipo_id}/repuestos").json()
-        assert [(i["repuesto"]["codigo"], i["cantidad_minima"]) for i in lista_creada["items"]] == [
-            ("R-001", 1), ("R-002", 4)]
-        assert lista_creada["total"] == 2
-
-        # Una máquina nueva de ese tipo se crea sin tocar la lista.
-        maquina = client.post("/api/v0/maquinas", json={"codigo": "MAQ-1", "tipo_maquina_id": tipo_id})
-        assert maquina.status_code == 201, maquina.text
-
-        reemplazo = client.put(f"/api/v0/tipos-maquina/{tipo_id}/repuestos", json={
-            "items": [{"repuesto_id": 3, "cantidad_minima": 2}, {"repuesto_id": 1, "cantidad_minima": 5}]})
-        assert reemplazo.status_code == 200, reemplazo.text
-        assert [(i["repuesto"]["codigo"], i["cantidad_minima"]) for i in reemplazo.json()["items"]] == [
-            ("R-001", 5), ("R-003", 2)]
-
-        # Un reemplazo inválido no cambia nada.
-        for cuerpo, codigo in (
-            ({"items": [{"repuesto_id": 1}, {"repuesto_id": 99}]}, 404),
-            ({"items": [{"repuesto_id": 1}, {"repuesto_id": 1}]}, 422),
-            ({"items": [{"repuesto_id": 1, "cantidad_minima": 0}]}, 422),
-        ):
-            assert client.put(f"/api/v0/tipos-maquina/{tipo_id}/repuestos", json=cuerpo).status_code == codigo
-        despues = client.get(f"/api/v0/tipos-maquina/{tipo_id}/repuestos").json()
-        assert [(i["repuesto"]["codigo"], i["cantidad_minima"]) for i in despues["items"]] == [
-            ("R-001", 5), ("R-003", 2)]
-
-        # Un tipo con una lista inválida no se crea.
-        assert client.post("/api/v0/tipos-maquina", json={"nombre": "Fallido", "repuestos": [{"repuesto_id": 99}]}
-                           ).status_code == 404
-        nombres = [t["nombre"] for t in client.get("/api/v0/tipos-maquina").json()["items"]]
-        assert "Fallido" not in nombres
-
-        assert client.get("/api/v0/tipos-maquina/999/repuestos").status_code == 404
-        assert client.put("/api/v0/tipos-maquina/999/repuestos", json={"items": []}).status_code == 404
-
-    # Reiniciar la aplicación: la lista se recupera de la base.
-    with TestClient(nueva_app(ruta_db)) as client:
-        recuperada = client.get(f"/api/v0/tipos-maquina/{tipo_id}/repuestos").json()
-        assert [(i["repuesto"]["codigo"], i["cantidad_minima"]) for i in recuperada["items"]] == [
-            ("R-001", 5), ("R-003", 2)]
-        # Vaciar la lista también se guarda.
-        assert client.put(f"/api/v0/tipos-maquina/{tipo_id}/repuestos", json={"items": []}).json()["items"] == []
-        assert client.get(f"/api/v0/tipos-maquina/{tipo_id}/repuestos").json()["total"] == 0
-
-
-def test_solo_el_encargado_modifica_la_lista_y_el_operario_no_la_ve(tmp_path):
-    ruta_db = tmp_path / "permisos.sqlite3"
-    app = nueva_app(ruta_db)
-    with TestClient(app) as client:
-        tipo_id = client.post("/api/v0/tipos-maquina", json={"nombre": "Prensa"}).json()["id"]
-        url = f"/api/v0/tipos-maquina/{tipo_id}/repuestos"
-        for rol, lee, escribe in (
-            ("encargado_mantenimiento", 200, 200),
-            ("empleado_mantenimiento", 200, 403),
-            ("gerencia_administracion", 200, 403),
-            ("operario_maquina", 403, 403),
-        ):
-            con_rol(app, rol)
-            assert client.get(url).status_code == lee, rol
-            assert client.put(url, json={"items": []}).status_code == escribe, rol

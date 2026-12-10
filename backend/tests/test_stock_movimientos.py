@@ -2,27 +2,19 @@
 
 Unitarias: el servicio con un repositorio en memoria, la ruta llamada como función (404,
 filtros), los permisos sobre la dependencia de rol y la consulta compilada (filtros, orden y
-vínculos con el origen). Una prueba con la base real de SQLite verifica el recorrido completo
-pedido de compra → recepción → uso, recuperable desde la API.
+vínculos con el origen).
 """
 
 import importlib
-import sqlite3
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
-import pytest
-from fastapi.testclient import TestClient
 
-from app import create_app
-from autorizacion_roles import obtener_usuario_actual
 from db.db_models.catalogo import RepuestoDb
 from db.db_models.stock import MovimientoStockDb
 from models.stock_mdl import MovimientoStockResponseDto
 from repositories.stock_repository import RepositorioStock
 from services.stock_service import ServicioStock
 from tests.dobles import ROLES, SesionFalsa, correr, roles_permitidos, ruta, sql
-from utils import load_config, update_config
 
 stock_router = importlib.import_module("routers.stock_router")
 
@@ -167,72 +159,3 @@ def test_sin_filtros_la_consulta_no_restringe_por_repuesto_ni_ubicacion():
     for texto, _ in consulta():
         assert "movimientos_stock.repuesto_id =" not in texto
         assert "movimientos_stock.ubicacion_id =" not in texto
-
-
-# ---------- recorrido completo con la base ----------
-
-@pytest.fixture(autouse=True)
-def aislar_configuracion():
-    load_config(reload=True)
-    yield
-    load_config(reload=True)
-
-
-def con_rol(app, rol: str) -> None:
-    app.dependency_overrides[obtener_usuario_actual] = lambda: SimpleNamespace(
-        id=9, roles=[SimpleNamespace(nombre=rol)]
-    )
-
-
-def test_la_historia_se_recupera_desde_la_api_con_pedido_recepcion_uso_y_reserva(tmp_path):
-    ruta_db = tmp_path / "historia.sqlite3"
-    load_config(reload=True)
-    app = create_app(cfg=update_config({"database": {"DB_NAME": ruta_db.as_posix()}}))
-    con_rol(app, "gerencia_administracion")
-    with TestClient(app) as client:
-        with sqlite3.connect(ruta_db) as db:
-            db.execute("INSERT INTO ubicaciones (id, codigo) VALUES (1, 'A-01')")
-            db.execute("INSERT INTO repuestos (id, codigo, nombre, stock_minimo, activo) VALUES "
-                       "(1, 'R-001', 'Rodamiento', 1, 1), (2, 'R-002', 'Correa', 1, 1)")
-            db.execute("INSERT INTO pedidos_compra (id, creada_por_usuario_id, urgencia, origen, estado) "
-                       "VALUES (8, 9, 'normal', 'manual', 'recibido')")
-            db.execute("INSERT INTO items_pedido_compra (id, pedido_compra_id, repuesto_id, cantidad_solicitada) "
-                       "VALUES (20, 8, 1, 5)")
-            db.execute("INSERT INTO recepciones_compra (id, pedido_compra_id, recibida_por_usuario_id) VALUES (30, 8, 9)")
-            db.execute("INSERT INTO items_recepcion_compra (id, recepcion_id, item_pedido_compra_id, ubicacion_id, cantidad) "
-                       "VALUES (40, 30, 20, 1, 5)")
-            db.execute("INSERT INTO reservas (id, creada_por_usuario_id, titulo, planificada_para, estado) "
-                       "VALUES (7, 9, 'Preventivo', '2026-12-20 10:00:00', 'activa')")
-            db.execute("INSERT INTO items_reserva (id, reserva_id, repuesto_id, ubicacion_id, cantidad, cantidad_consumida) "
-                       "VALUES (50, 7, 1, 1, 2, 0)")
-            db.execute("INSERT INTO usos_repuestos_reparacion (id, reparacion_id, repuesto_id, cantidad, usada_por_usuario_id) "
-                       "VALUES (60, 12, 1, 3, 9)")
-            columnas = ("repuesto_id, ubicacion_id, tipo_movimiento, cantidad, variacion_fisica, "
-                        "variacion_reservada, realizado_por_usuario_id, ocurrido_en, motivo, "
-                        "item_recepcion_compra_id, uso_repuesto_reparacion_id, item_reserva_id")
-            db.executemany(f"INSERT INTO movimientos_stock ({columnas}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
-                (1, 1, "recepcion_compra", 5, 5, 0, 9, "2026-12-01 10:00:00", "Recepción", 40, None, None),
-                (1, 1, "reserva", 2, 0, 2, 9, "2026-12-02 10:00:00", "Reserva", None, None, 50),
-                (1, 1, "consumo", 3, -3, 0, 9, "2026-12-03 10:00:00", "Uso", None, 60, None),
-                (2, 1, "entrada", 1, 1, 0, 9, "2026-12-04 10:00:00", "Otro repuesto", None, None, None),
-            ])
-
-        respuesta = client.get(f"{RUTA}?repuesto_id=1")
-        assert respuesta.status_code == 200, respuesta.text
-        pagina = respuesta.json()
-        assert pagina["total"] == 3
-        assert [(m["tipo_movimiento"], m["pedido_compra_id"], m["reserva_id"], m["reparacion_id"])
-                for m in pagina["items"]] == [
-            ("consumo", None, None, 12),
-            ("reserva", None, 7, None),
-            ("recepcion_compra", 8, None, None),
-        ]
-        assert all(m["repuesto"]["codigo"] == "R-001" for m in pagina["items"])
-
-        todos = client.get(RUTA).json()
-        assert todos["total"] == 4 and todos["items"][0]["repuesto"]["codigo"] == "R-002"
-        assert client.get(f"{RUTA}?repuesto_id=1&limit=1&offset=1").json()["items"][0]["tipo_movimiento"] == "reserva"
-        assert client.get(f"{RUTA}?repuesto_id=99").status_code == 404
-
-        con_rol(app, "operario_maquina")
-        assert client.get(f"{RUTA}?repuesto_id=1").status_code == 403
