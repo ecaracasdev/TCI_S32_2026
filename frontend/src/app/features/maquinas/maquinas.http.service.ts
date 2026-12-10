@@ -2,7 +2,14 @@ import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable, map } from 'rxjs';
 import { environment } from '../../../environments/environment';
-import { DatosMaquina, MaquinaDto, Pagina, TipoMaquinaDto } from './maquinas.models';
+import {
+  DatosMaquina,
+  MaquinaDto,
+  Pagina,
+  RepuestoDeTipoCreateDto,
+  RepuestoDeTipoDto,
+  TipoMaquinaDto,
+} from './maquinas.models';
 import { MaquinasService } from './maquinas.service';
 
 @Injectable({ providedIn: 'root' })
@@ -25,8 +32,23 @@ export class MaquinasHttpService extends MaquinasService {
     return this.http.get<Pagina<TipoMaquinaDto>>(`${environment.apiUrl}/api/v0/tipos-maquina?limit=100`).pipe(map((pagina) => pagina.items));
   }
 
-  crearTipo(nombre: string): Observable<TipoMaquinaDto> {
-    return this.http.post<TipoMaquinaDto>(`${environment.apiUrl}/api/v0/tipos-maquina`, { nombre });
+  crearTipo(nombre: string, repuestos: RepuestoDeTipoCreateDto[] = []): Observable<TipoMaquinaDto> {
+    return this.http.post<TipoMaquinaDto>(`${environment.apiUrl}/api/v0/tipos-maquina`, { nombre, repuestos });
+  }
+
+  listarRepuestosDeTipo(tipoId: number): Observable<RepuestoDeTipoDto[]> {
+    return this.http
+      .get<Pagina<RepuestoDeTipoDto>>(`${environment.apiUrl}/api/v0/tipos-maquina/${tipoId}/repuestos`)
+      .pipe(map((pagina) => pagina.items));
+  }
+
+  reemplazarRepuestosDeTipo(
+    tipoId: number,
+    items: RepuestoDeTipoCreateDto[],
+  ): Observable<RepuestoDeTipoDto[]> {
+    return this.http
+      .put<Pagina<RepuestoDeTipoDto>>(`${environment.apiUrl}/api/v0/tipos-maquina/${tipoId}/repuestos`, { items })
+      .pipe(map((pagina) => pagina.items));
   }
 
   crear(datos: DatosMaquina): Observable<MaquinaDto> {

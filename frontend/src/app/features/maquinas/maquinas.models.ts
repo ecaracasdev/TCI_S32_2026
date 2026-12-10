@@ -33,3 +33,20 @@ export interface MaquinaDto {
   creado_en: string;
   actualizado_en?: string | null;
 }
+
+/** Repuesto de la lista de un tipo de máquina, con la cantidad mínima que debe haber (EC-05). */
+export interface RepuestoDeTipoDto {
+  repuesto: { id: number; codigo: string; nombre: string };
+  cantidad_minima: number;
+}
+
+export interface RepuestoDeTipoCreateDto {
+  repuesto_id: number;
+  cantidad_minima: number;
+}
+
+/** Cuerpo de error del contrato v0 (`ErrorResponseDto`). */
+export interface ErrorApiDto {
+  codigo: string;
+  mensaje: string;
+}

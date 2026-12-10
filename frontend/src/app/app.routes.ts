@@ -322,6 +322,11 @@ export const routes: Routes = [
             useFactory: () =>
               environment.useMockData ? inject(MockMaquinasService) : inject(MaquinasHttpService),
           },
+          {
+            provide: RepuestosService,
+            useFactory: () =>
+              environment.useMockData ? inject(MockRepuestosService) : inject(RepuestosHttpService),
+          },
         ],
         children: [
           {
