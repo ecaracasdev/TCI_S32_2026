@@ -16,6 +16,19 @@
 
   </header>
 
+  @if (pedidoCreado(); as id) {
+
+    <p
+      role="status"
+      class="rounded-lg border border-border bg-muted px-3 py-2 text-sm">
+
+      {{ config.pedidoCreado(id) }}
+
+    </p>
+
+  }
+
+
   <section hlmCard>
 
     <div hlmCardContent class="flex flex-col gap-4">
@@ -230,6 +243,20 @@
 
       </div>
 
+      @if (puedeCrear()) {
+
+        <button
+          hlmBtn
+          type="button"
+          [disabled]="!puedeRevisar()"
+          (click)="abrirResumen()">
+
+          {{ config.generar }}
+
+        </button>
+
+      }
+
 
     </div>
 
@@ -252,19 +279,19 @@
 
               <p class="text-xs font-medium tracking-widest text-muted-foreground">
 
-                SIMULACIÓN · DRY RUN
+                {{ config.resumen.eyebrow }}
 
               </p>
 
               <h2 hlmCardTitle>
 
-                Revisión de orden de compra
+                {{ config.resumen.titulo }}
 
               </h2>
 
               <p class="text-sm text-muted-foreground">
 
-                Simulación: revisá las líneas y el historial antes de confirmar.
+                {{ config.resumen.descripcion }}
 
               </p>
 
@@ -320,7 +347,7 @@
               </p>
 
               <p class="font-semibold">
-                Sin registrar
+                {{ config.resumen.estadoInicial }}
               </p>
 
             </section>
@@ -380,81 +407,21 @@
 
           </div>
 
-          <div class="mt-6">
+          @if (errorGuardado(); as mensaje) {
 
-            <h3 class="mb-3 text-lg font-semibold">
+            <div
+              role="alert"
+              class="mt-6 rounded-lg border border-destructive bg-muted p-4">
 
-              Historial de referencia
+              <p class="text-sm font-medium">
 
-            </h3>
+                {{ mensaje }}
 
-            <div class="flex flex-col divide-y rounded-lg border">
-
-              <div class="flex items-center justify-between bg-muted p-4">
-
-                <div>
-
-                  <p class="font-medium">
-                    #PC-0084
-                  </p>
-
-                  <p class="text-xs text-muted-foreground">
-
-                    3 repuestos · Hoy · 07:54
-
-                  </p>
-
-                </div>
-
-                <span
-                  hlmBadge
-                  variant="outline">
-
-                  Pendiente
-
-                </span>
-
-              </div>
-
-              <div class="flex items-center justify-between bg-muted p-4">
-
-                <div>
-
-                  <p class="font-medium">
-                    #PC-0081
-                  </p>
-
-                  <p class="text-xs text-muted-foreground">
-
-                    5 repuestos · Ayer · 16:20
-
-                  </p>
-
-                </div>
-
-                <span
-                  hlmBadge
-                  variant="secondary">
-
-                  En camino
-
-                </span>
-
-              </div>
+              </p>
 
             </div>
 
-          </div>
-
-          <div class="mt-6 rounded-lg border bg-muted p-4">
-
-            <p class="text-sm text-muted-foreground">
-
-              Esta es una vista previa; confirmar no guarda ni envía una orden real.
-
-            </p>
-
-          </div>
+          }
 
         </div>
 
@@ -466,18 +433,20 @@
             hlmBtn
             variant="outline"
             type="button"
+            [disabled]="guardando()"
             (click)="cerrarResumen()">
 
-            Cancelar
+            {{ config.resumen.cancelar }}
 
           </button>
 
           <button
             hlmBtn
             type="button"
-            (click)="cerrarResumen()">
+            [disabled]="guardando()"
+            (click)="confirmar()">
 
-            Confirmar orden
+            {{ guardando() ? config.resumen.guardando : config.resumen.confirmar }}
 
           </button>
 

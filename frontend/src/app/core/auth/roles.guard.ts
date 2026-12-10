@@ -22,6 +22,9 @@ export const ROLES_CONSULTA_REPARACION = ROLES_LECTURA_PLANTA;
 export const ROLES_CONSULTA_PEDIDOS = ['encargado_mantenimiento', 'gerencia_administracion'];
 export const ROLES_GESTION_PEDIDOS = ['encargado_mantenimiento'];
 
+/** Crean pedidos desde la lista de compras; gerencia es solo lectura (docs/actores.md). */
+export const ROLES_CREACION_PEDIDOS = ['empleado_mantenimiento', 'encargado_mantenimiento'];
+
 export function tieneAlgunRol(roles: string[], permitidos: string[]): boolean {
   return roles.some((rol) => permitidos.includes(rol.toLowerCase()));
 }

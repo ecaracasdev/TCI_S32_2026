@@ -42,6 +42,9 @@ class ServicioFalso extends PedidosCompraService {
   registrarRecepcion(): Observable<never> {
     throw new Error('no se usa');
   }
+  crear(): Observable<never> {
+    throw new Error('no se usa');
+  }
   aprobar(id: number) {
     this.aprobarLlamadas.push(id);
     return this.falla

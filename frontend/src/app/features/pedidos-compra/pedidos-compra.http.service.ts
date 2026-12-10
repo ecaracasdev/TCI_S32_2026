@@ -6,6 +6,7 @@ import {
   AprobarPedidoCompraDto,
   CancelarPedidoCompraDto,
   Pagina,
+  PedidoCompraCreateDto,
   PedidoCompraDto,
   RecepcionCompraCreateDto,
   RecepcionCompraDto,
@@ -25,6 +26,10 @@ export class PedidosCompraHttpService extends PedidosCompraService {
 
   obtenerPorId(id: number): Observable<PedidoCompraDto> {
     return this.http.get<PedidoCompraDto>(`${this.url}/${id}`);
+  }
+
+  crear(datos: PedidoCompraCreateDto): Observable<PedidoCompraDto> {
+    return this.http.post<PedidoCompraDto>(this.url, datos);
   }
 
   listarUbicaciones(): Observable<UbicacionDto[]> {
