@@ -151,6 +151,14 @@ export const routes: Routes = [
             useFactory: () =>
               environment.useMockData ? inject(MockRepuestosService) : inject(RepuestosHttpService),
           },
+          // La lista de compras crea el pedido (POST /api/v0/pedidos-compra).
+          {
+            provide: PedidosCompraService,
+            useFactory: () =>
+              environment.useMockData
+                ? inject(MockPedidosCompraService)
+                : inject(PedidosCompraHttpService),
+          },
         ],
         loadComponent: () =>
           import('./features/compras/compras.page').then((page) => page.ComprasPage),
