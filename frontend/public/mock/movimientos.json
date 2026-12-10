@@ -1,0 +1,133 @@
+{
+  "items": [
+    {
+      "id": 6,
+      "repuesto": {
+        "id": 142,
+        "codigo": "REP-00142",
+        "nombre": "Rodamiento 6205-2RS"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "consumo",
+      "cantidad": 1,
+      "variacion_fisica": -1,
+      "variacion_reservada": 0,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-20T15:30:00Z",
+      "motivo": "Uso en la reparación 4 (incidencia 9).",
+      "reparacion_id": 4
+    },
+    {
+      "id": 5,
+      "repuesto": {
+        "id": 142,
+        "codigo": "REP-00142",
+        "nombre": "Rodamiento 6205-2RS"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "liberacion",
+      "cantidad": 1,
+      "variacion_fisica": 0,
+      "variacion_reservada": -1,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-18T09:00:00Z",
+      "motivo": "Liberación de la reserva 2.",
+      "reserva_id": 2
+    },
+    {
+      "id": 4,
+      "repuesto": {
+        "id": 142,
+        "codigo": "REP-00142",
+        "nombre": "Rodamiento 6205-2RS"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "reserva",
+      "cantidad": 1,
+      "variacion_fisica": 0,
+      "variacion_reservada": 1,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-15T11:00:00Z",
+      "motivo": "Reserva 2.",
+      "reserva_id": 2
+    },
+    {
+      "id": 3,
+      "repuesto": {
+        "id": 142,
+        "codigo": "REP-00142",
+        "nombre": "Rodamiento 6205-2RS"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "recepcion_compra",
+      "cantidad": 5,
+      "variacion_fisica": 5,
+      "variacion_reservada": 0,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-05T10:20:00Z",
+      "motivo": "Recepción del pedido de compra 101.",
+      "pedido_compra_id": 101
+    },
+    {
+      "id": 2,
+      "repuesto": {
+        "id": 87,
+        "codigo": "REP-00087",
+        "nombre": "Filtro de aceite FO-18"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "consumo",
+      "cantidad": 2,
+      "variacion_fisica": -2,
+      "variacion_reservada": 0,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-12T14:00:00Z",
+      "motivo": "Uso en la reparación 3 (incidencia 7).",
+      "reparacion_id": 3
+    },
+    {
+      "id": 1,
+      "repuesto": {
+        "id": 87,
+        "codigo": "REP-00087",
+        "nombre": "Filtro de aceite FO-18"
+      },
+      "ubicacion": {
+        "id": 1,
+        "codigo": "A-03-12",
+        "descripcion": "Estante A, nivel 3"
+      },
+      "tipo_movimiento": "recepcion_compra",
+      "cantidad": 6,
+      "variacion_fisica": 6,
+      "variacion_reservada": 0,
+      "realizado_por_usuario_id": 2,
+      "ocurrido_en": "2026-11-01T10:00:00Z",
+      "motivo": "Recepción del pedido de compra 101.",
+      "pedido_compra_id": 101
+    }
+  ],
+  "total": 6,
+  "offset": 0,
+  "limit": 100
+}

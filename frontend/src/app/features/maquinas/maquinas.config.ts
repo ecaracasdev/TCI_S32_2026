@@ -37,6 +37,32 @@ export const MAQUINAS_CONFIG = {
     actualizado: 'Última actualización',
     noInformado: 'No informado',
   },
+  repuestosDelTipo: {
+    titulo: 'Repuestos del tipo de máquina',
+    descripcion:
+      'Los repuestos que usa este tipo de máquina y la cantidad mínima de cada uno. Vale para todas las máquinas del tipo.',
+    cargando: 'Cargando repuestos del tipo...',
+    error: 'No se pudieron cargar los repuestos del tipo.',
+    vacia: 'Este tipo todavía no tiene repuestos asociados.',
+    minimo: 'mínimo',
+    guardar: 'Guardar lista',
+    guardando: 'Guardando...',
+    descartar: 'Descartar cambios',
+    exito: 'Lista de repuestos guardada.',
+    errorGuardar: 'No se pudo guardar la lista. No se cambió nada.',
+  },
+  editor: {
+    agregarTitulo: 'Agregar repuesto',
+    repuesto: 'Repuesto',
+    cantidad: 'Cantidad mínima',
+    elegir: 'Elegí...',
+    agregar: 'Agregar repuesto',
+    quitar: 'Quitar',
+    vacia: 'Todavía no hay repuestos en la lista.',
+    sinMas: 'Ya agregaste todos los repuestos activos.',
+    elegirRepuesto: 'Elegí un repuesto.',
+    cantidadInvalida: 'La cantidad mínima tiene que ser un número entero de 1 o más.',
+  },
 } as const;
 
 export const ESTADOS_MAQUINA: Record<

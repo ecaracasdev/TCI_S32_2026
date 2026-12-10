@@ -547,6 +547,170 @@
         }
       }
     },
+    "/api/v0/tipos-maquina/{tipo_id}/repuestos": {
+      "get": {
+        "tags": [
+          "Máquinas"
+        ],
+        "summary": "Listar repuestos del tipo de máquina",
+        "description": "Lista los repuestos asociados a un tipo de máquina y la cantidad mínima de cada uno.",
+        "operationId": "listar_repuestos_de_tipo_api_v0_tipos_maquina__tipo_id__repuestos_get",
+        "security": [
+          {
+            "Autenticación Bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tipo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Tipo Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "La operación se completó correctamente.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginaResponseDto_RepuestoDeTipoResponseDto_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Autenticación requerida.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso inexistente.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicto con el estado o stock actual.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Los datos enviados no cumplen el formato esperado.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Máquinas"
+        ],
+        "summary": "Reemplazar repuestos del tipo de máquina",
+        "description": "Reemplaza la lista completa de repuestos del tipo; una lista vacía la deja sin repuestos.",
+        "operationId": "reemplazar_repuestos_de_tipo_api_v0_tipos_maquina__tipo_id__repuestos_put",
+        "security": [
+          {
+            "Autenticación Bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tipo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Tipo Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActualizarRepuestosDeTipoDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "La operación se completó correctamente.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginaResponseDto_RepuestoDeTipoResponseDto_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Autenticación requerida.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recurso inexistente.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicto con el estado o stock actual.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Los datos enviados no cumplen el formato esperado.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v0/repuestos": {
       "get": {
         "tags": [
@@ -3311,6 +3475,23 @@
   },
   "components": {
     "schemas": {
+      "ActualizarRepuestosDeTipoDto": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RepuestoDeTipoCreateDto"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "ActualizarRepuestosDeTipoDto",
+        "description": "Lista completa de repuestos del tipo: reemplaza a la anterior; vacía, la deja sin repuestos."
+      },
       "AlertaStockResponseDto": {
         "properties": {
           "repuesto": {
@@ -4090,6 +4271,7 @@
             "type": "string",
             "enum": [
               "entrada",
+              "recepcion_compra",
               "salida",
               "reserva",
               "liberacion",
@@ -4162,6 +4344,42 @@
               }
             ],
             "title": "Item Reserva Id"
+          },
+          "pedido_compra_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pedido Compra Id",
+            "description": "Pedido de compra de origen, si es una recepción."
+          },
+          "reparacion_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reparacion Id",
+            "description": "Reparación en la que se usó el repuesto, si es un consumo."
+          },
+          "reserva_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reserva Id",
+            "description": "Reserva que originó el movimiento, si corresponde."
           }
         },
         "type": "object",
@@ -4347,6 +4565,40 @@
           "limit"
         ],
         "title": "PaginaResponseDto[PedidoCompraResponseDto]"
+      },
+      "PaginaResponseDto_RepuestoDeTipoResponseDto_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RepuestoDeTipoResponseDto"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Offset"
+          },
+          "limit": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Limit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "offset",
+          "limit"
+        ],
+        "title": "PaginaResponseDto[RepuestoDeTipoResponseDto]"
       },
       "PaginaResponseDto_RepuestoResponseDto_": {
         "properties": {
@@ -4894,6 +5146,45 @@
         ],
         "title": "RepuestoCreateDto"
       },
+      "RepuestoDeTipoCreateDto": {
+        "properties": {
+          "repuesto_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Repuesto Id"
+          },
+          "cantidad_minima": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Cantidad Minima",
+            "default": 1
+          }
+        },
+        "type": "object",
+        "required": [
+          "repuesto_id"
+        ],
+        "title": "RepuestoDeTipoCreateDto",
+        "description": "Un repuesto de la lista de un tipo de máquina y la cantidad mínima que debe haber."
+      },
+      "RepuestoDeTipoResponseDto": {
+        "properties": {
+          "repuesto": {
+            "$ref": "#/components/schemas/RepuestoResumenDto"
+          },
+          "cantidad_minima": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Cantidad Minima"
+          }
+        },
+        "type": "object",
+        "required": [
+          "repuesto",
+          "cantidad_minima"
+        ],
+        "title": "RepuestoDeTipoResponseDto"
+      },
       "RepuestoResponseDto": {
         "properties": {
           "id": {
@@ -5298,6 +5589,14 @@
               }
             ],
             "title": "Descripcion"
+          },
+          "repuestos": {
+            "items": {
+              "$ref": "#/components/schemas/RepuestoDeTipoCreateDto"
+            },
+            "type": "array",
+            "title": "Repuestos",
+            "description": "Lista inicial de repuestos asociados al tipo; se puede cambiar después."
           }
         },
         "type": "object",

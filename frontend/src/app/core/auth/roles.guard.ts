@@ -22,6 +22,10 @@ export const ROLES_CONSULTA_REPARACION = ROLES_LECTURA_PLANTA;
 export const ROLES_CONSULTA_PEDIDOS = ['encargado_mantenimiento', 'gerencia_administracion'];
 export const ROLES_GESTION_PEDIDOS = ['encargado_mantenimiento'];
 
+/** Reservas: empleado y encargado crean y ejecutan; solo el encargado libera (RN-05); gerencia consulta. */
+export const ROLES_GESTION_RESERVAS = ['empleado_mantenimiento', 'encargado_mantenimiento'];
+export const ROLES_LIBERAR_RESERVA = ['encargado_mantenimiento'];
+
 export function tieneAlgunRol(roles: string[], permitidos: string[]): boolean {
   return roles.some((rol) => permitidos.includes(rol.toLowerCase()));
 }

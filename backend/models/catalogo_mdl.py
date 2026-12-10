@@ -15,9 +15,26 @@ class TipoMaquinaResponseDto(TipoMaquinaResumenDto):
     activo: bool
 
 
+class RepuestoDeTipoCreateDto(RequestDto):
+    """Un repuesto de la lista de un tipo de máquina y la cantidad mínima que debe haber."""
+
+    repuesto_id: PositiveInt
+    cantidad_minima: PositiveInt = 1
+
+
 class TipoMaquinaCreateDto(RequestDto):
     nombre: str = Field(min_length=1, max_length=100)
     descripcion: str | None = None
+    repuestos: list[RepuestoDeTipoCreateDto] = Field(
+        default_factory=list,
+        description="Lista inicial de repuestos asociados al tipo; se puede cambiar después.",
+    )
+
+
+class ActualizarRepuestosDeTipoDto(RequestDto):
+    """Lista completa de repuestos del tipo: reemplaza a la anterior; vacía, la deja sin repuestos."""
+
+    items: list[RepuestoDeTipoCreateDto]
 
 
 class UbicacionResumenDto(ResponseDto):
@@ -68,6 +85,11 @@ class RepuestoResumenDto(ResponseDto):
     id: int
     codigo: str
     nombre: str
+
+
+class RepuestoDeTipoResponseDto(ResponseDto):
+    repuesto: RepuestoResumenDto
+    cantidad_minima: PositiveInt
 
 
 class StockUbicacionResponseDto(ResponseDto):
