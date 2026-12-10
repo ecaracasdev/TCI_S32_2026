@@ -4090,6 +4090,7 @@
             "type": "string",
             "enum": [
               "entrada",
+              "recepcion_compra",
               "salida",
               "reserva",
               "liberacion",
@@ -4162,6 +4163,42 @@
               }
             ],
             "title": "Item Reserva Id"
+          },
+          "pedido_compra_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pedido Compra Id",
+            "description": "Pedido de compra de origen, si es una recepción."
+          },
+          "reparacion_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reparacion Id",
+            "description": "Reparación en la que se usó el repuesto, si es un consumo."
+          },
+          "reserva_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reserva Id",
+            "description": "Reserva que originó el movimiento, si corresponde."
           }
         },
         "type": "object",

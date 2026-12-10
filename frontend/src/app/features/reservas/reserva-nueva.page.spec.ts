@@ -60,6 +60,9 @@ class RepuestosFalso extends RepuestosService {
   crearUbicacion(): Observable<never> {
     throw new Error('no se usa');
   }
+  listarMovimientos(): Observable<never> {
+    throw new Error('no se usa');
+  }
 }
 
 class ReservasFalso extends ReservasService {

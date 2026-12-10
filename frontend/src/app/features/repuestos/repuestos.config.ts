@@ -1,5 +1,5 @@
 import { type BadgeVariants } from '@shared/ui/badge';
-import { type EstadoStock, type FiltroEstado } from './repuestos.models';
+import { type EstadoStock, type FiltroEstado, type TipoMovimiento } from './repuestos.models';
 
 /** Textos de las vistas de repuestos, centralizados para no repetirlos en las plantillas. */
 export const REPUESTOS_CONFIG = {
@@ -43,6 +43,19 @@ export const REPUESTOS_CONFIG = {
     cargando: 'Cargando repuesto…',
     error: 'No se pudo cargar el repuesto.',
     editar: 'Editar repuesto',
+  },
+  historia: {
+    titulo: 'Historia del repuesto',
+    descripcion: 'Cuándo se recibió, se reservó y se usó: de lo más reciente a lo más antiguo.',
+    cargando: 'Cargando historia…',
+    error: 'No se pudo cargar la historia del repuesto.',
+    vacia: 'Este repuesto todavía no tiene movimientos.',
+    columnas: { fecha: 'Fecha', movimiento: 'Movimiento', cantidad: 'Cantidad', ubicacion: 'Ubicación', origen: 'Origen' },
+    pedido: 'Pedido de compra',
+    reparacion: 'Reparación',
+    reserva: 'Reserva',
+    reservado: 'reservado',
+    sinOrigen: '—',
   },
   nuevo: 'Nuevo repuesto',
   ubicaciones: {
@@ -105,4 +118,14 @@ export const ESTADOS_STOCK: Record<EstadoStock, { etiqueta: string; variante: Ba
   sin_stock: { etiqueta: 'Sin stock', variante: 'destructive' },
   bajo_minimo: { etiqueta: 'Bajo mínimo', variante: 'warning' },
   normal: { etiqueta: 'Disponible', variante: 'success' },
+};
+
+/** Cómo se muestra cada tipo de movimiento en la historia del repuesto. */
+export const TIPOS_MOVIMIENTO: Record<TipoMovimiento, { etiqueta: string; variante: BadgeVariants['variant'] }> = {
+  entrada: { etiqueta: 'Entrada', variante: 'secondary' },
+  recepcion_compra: { etiqueta: 'Recepción de compra', variante: 'secondary' },
+  salida: { etiqueta: 'Salida', variante: 'outline' },
+  reserva: { etiqueta: 'Reserva', variante: 'default' },
+  liberacion: { etiqueta: 'Liberación', variante: 'outline' },
+  consumo: { etiqueta: 'Consumo', variante: 'destructive' },
 };

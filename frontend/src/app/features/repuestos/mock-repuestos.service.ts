@@ -2,6 +2,7 @@ import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable, map, of } from 'rxjs';
 import {
+  MovimientoStockDto,
   Pagina,
   RepuestoCreateDto,
   RepuestoDto,
@@ -88,6 +89,11 @@ export class MockRepuestosService extends RepuestosService {
         this.ubicaciones = [...items, ubicacion];
         return ubicacion;
       }),
+    );
+  }
+  listarMovimientos(repuestoId: number): Observable<MovimientoStockDto[]> {
+    return this.http.get<Pagina<MovimientoStockDto>>('mock/movimientos.json').pipe(
+      map((pagina) => pagina.items.filter((item) => item.repuesto.id === repuestoId)),
     );
   }
 }
