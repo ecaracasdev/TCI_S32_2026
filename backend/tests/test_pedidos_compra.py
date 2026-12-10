@@ -1,864 +1,775 @@
-
-"""Pruebas HTTP de pedidos de compra y recepción de stock."""
-
-import sqlite3
+import importlib
+import inspect
+import json
+from collections import defaultdict
+from types import SimpleNamespace
+from typing import Annotated
 
 import pytest
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
+from pydantic import TypeAdapter, ValidationError
 
-from app import create_app
-from autenticacion_jwt import crear_hash_contrasena
-from utils import load_config, update_config
+from autorizacion_roles import obtener_usuario_actual
+from db.db_models.compras import (
+    ItemPedidoCompraDb,
+    ItemRecepcionCompraDb,
+    PedidoCompraDb,
+    RecepcionCompraDb,
+)
+from models.compra_mdl import (
+    AsignarPedidoCompraDto,
+    CancelarPedidoCompraDto,
+    EstadoPedidoDto,
+    PedidoCompraCreateDto,
+    RecepcionCompraCreateDto,
+    RevisarPedidoCompraDto,
+)
+from services.pedidos_compra_service import (
+    ErrorPedidoCompra,
+    ServicioPedidosCompra,
+)
 
+# Se importa por ruta completa: ``routers`` re-exporta el APIRouter con el mismo nombre.
+router = importlib.import_module("routers.pedidos_compra_router")
 
-CONTRASENA = "Prueba1234"
-
-ROLES = {
-    "operario": "operario_maquina",
-    "empleado": "empleado_mantenimiento",
-    "encargado": "encargado_mantenimiento",
-    "gerencia": "gerencia_administracion",
-}
-
-
-def cargar_datos(base):
-    """Carga usuarios, roles, ubicaciones y repuestos para las pruebas."""
-    conexion = sqlite3.connect(base)
-
-    try:
-        cursor = conexion.cursor()
-
-        usuarios = [
-            (1, "Operario", "Prueba", "M", "operario@test.com", ROLES["operario"]),
-            (2, "Empleado", "Prueba", "M", "empleado@test.com", ROLES["empleado"]),
-            (3, "Encargado", "Prueba", "M", "encargado@test.com", ROLES["encargado"]),
-            (4, "Gerencia", "Prueba", "M", "gerencia@test.com", ROLES["gerencia"]),
-        ]
-
-        for rol_id, nombre_rol in enumerate(ROLES.values(), start=1):
-            cursor.execute(
-                "INSERT INTO roles (id, nombre) VALUES (?, ?)",
-                (rol_id, nombre_rol),
-            )
-
-        for usuario_id, nombre, apellido, genero, correo, rol in usuarios:
-            cursor.execute(
-                """
-                INSERT INTO usuarios (
-                    id, nombre, apellido, genero, correo,
-                    hash_contrasena, verificado
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    usuario_id,
-                    nombre,
-                    apellido,
-                    genero,
-                    correo,
-                    crear_hash_contrasena(CONTRASENA),
-                    1,
-                ),
-            )
-
-            rol_id = list(ROLES.values()).index(rol) + 1
-            cursor.execute(
-                """
-                INSERT INTO usuarios_x_roles (usuario_id, rol_id)
-                VALUES (?, ?)
-                """,
-                (usuario_id, rol_id),
-            )
-
-        cursor.execute(
-            """
-            INSERT INTO ubicaciones (id, codigo, activo)
-            VALUES (1, 'DEP-01', 1)
-            """
-        )
-
-        cursor.execute(
-            """
-            INSERT INTO repuestos (id, codigo, nombre, stock_minimo)
-            VALUES (1, 'REP-01', 'Repuesto de prueba', 2)
-            """
-        )
-
-        cursor.execute(
-            """
-            INSERT INTO repuestos_x_ubicaciones (
-                repuesto_id, ubicacion_id,
-                cantidad_fisica, cantidad_reservada
-            )
-            VALUES (1, 1, 10, 0)
-            """
-        )
-
-        conexion.commit()
-    finally:
-        conexion.close()
+pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-def entorno(tmp_path):
-    """Crea una aplicación y una base SQLite aisladas."""
-    base = tmp_path / "pedidos_compra.db"
+def anyio_backend():
+    return "asyncio"
 
-    configuracion = load_config(reload=True)
-    jwt = configuracion.auth.JWT.model_copy(update={"HABILITADO": True})
 
-    aplicacion = create_app(
-        cfg=update_config(
+ESTADOS = [
+    "creado",
+    "pendiente_revision",
+    "pendiente_aprobacion",
+    "confirmado",
+    "cancelado",
+    "pendiente_recepcion",
+    "recibido",
+]
+ROLES = [
+    "operario_maquina",
+    "empleado_mantenimiento",
+    "encargado_mantenimiento",
+    "gerencia_administracion",
+]
+
+
+# ---------------------------------------------------------------- dobles de prueba
+
+
+class SesionFalsa:
+    """Solo cuenta los rollback: es lo único que el router le pide a la sesión."""
+
+    def __init__(self):
+        self.rollbacks = 0
+
+    async def rollback(self):
+        self.rollbacks += 1
+
+
+class RepoFalso:
+    """Repositorio en memoria con la misma interfaz que ``RepositorioPedidosCompra``."""
+
+    def __init__(self):
+        self.sesion = SesionFalsa()
+        self.pedidos = {}
+        self.repuestos = {}
+        self.ubicaciones = {}
+        self.items = []
+        self.recepciones = []
+        self.items_recepcion = []
+        self.movimientos = []
+        self.incrementos = []
+        self.guardados = []
+        self.listados = []
+        self.stock_actualiza = True
+        self._ultimo_id = 100
+
+    def _nuevo_id(self):
+        self._ultimo_id += 1
+        return self._ultimo_id
+
+    async def obtener_pedido(self, pedido_id):
+        return self.pedidos.get(pedido_id)
+
+    async def obtener_repuesto(self, repuesto_id):
+        return self.repuestos.get(repuesto_id)
+
+    async def obtener_ubicacion(self, ubicacion_id):
+        return self.ubicaciones.get(ubicacion_id)
+
+    async def listar(self, offset, limit, estado):
+        self.listados.append((offset, limit, estado))
+        pedidos = [
+            p for p in self.pedidos.values() if estado is None or p.estado == estado
+        ]
+        return pedidos[offset : offset + limit], len(pedidos)
+
+    async def items_por_pedido(self, pedido_ids):
+        agrupados = defaultdict(list)
+        for item in self.items:
+            if item.pedido_compra_id in pedido_ids:
+                agrupados[item.pedido_compra_id].append(
+                    (item, self.repuestos[item.repuesto_id])
+                )
+        return agrupados
+
+    async def recepciones_por_pedido(self, pedido_ids):
+        agrupados = defaultdict(list)
+        for recepcion in self.recepciones:
+            if recepcion.pedido_compra_id in pedido_ids:
+                agrupados[recepcion.pedido_compra_id].append(recepcion)
+        return agrupados
+
+    async def items_por_recepcion(self, recepcion_ids):
+        agrupados = defaultdict(list)
+        for item in self.items_recepcion:
+            if item.recepcion_id in recepcion_ids:
+                agrupados[item.recepcion_id].append(
+                    (item, self.ubicaciones[item.ubicacion_id])
+                )
+        return agrupados
+
+    async def incrementar_stock(self, repuesto_id, ubicacion_id, cantidad):
+        self.incrementos.append((repuesto_id, ubicacion_id, cantidad))
+        return self.stock_actualiza
+
+    async def guardar(self, entidad):
+        if entidad.id is None:
+            entidad.id = self._nuevo_id()
+        self.guardados.append(entidad)
+        if isinstance(entidad, PedidoCompraDb):
+            self.pedidos[entidad.id] = entidad
+        elif isinstance(entidad, ItemPedidoCompraDb):
+            self.items.append(entidad)
+        elif isinstance(entidad, RecepcionCompraDb):
+            self.recepciones.append(entidad)
+        elif isinstance(entidad, ItemRecepcionCompraDb):
+            self.items_recepcion.append(entidad)
+        return entidad
+
+    async def guardar_movimiento(self, movimiento):
+        self.movimientos.append(movimiento)
+
+
+@pytest.fixture
+def repo():
+    repositorio = RepoFalso()
+    repositorio.repuestos = {
+        1: SimpleNamespace(id=1, codigo="R-001", nombre="Rodamiento"),
+        2: SimpleNamespace(id=2, codigo="R-002", nombre="Correa"),
+    }
+    repositorio.ubicaciones = {
+        10: SimpleNamespace(id=10, codigo="A-1", descripcion=None, activo=True),
+        11: SimpleNamespace(id=11, codigo="B-2", descripcion=None, activo=True),
+        99: SimpleNamespace(id=99, codigo="X-9", descripcion=None, activo=False),
+    }
+    return repositorio
+
+
+@pytest.fixture
+def servicio(repo):
+    return ServicioPedidosCompra(repo)
+
+
+def usuario_con_rol(rol):
+    return SimpleNamespace(id=7, roles=[SimpleNamespace(nombre=rol)])
+
+
+def pedido_en(repo, estado, pedido_id=1, partidas=((1, 1, 5),)):
+    """Deja en el repo un pedido en ``estado`` con partidas ``(item_id, repuesto_id, cantidad)``."""
+    pedido = PedidoCompraDb(
+        id=pedido_id,
+        creada_por_usuario_id=1,
+        urgencia="normal",
+        origen="manual",
+        estado=estado,
+    )
+    repo.pedidos[pedido_id] = pedido
+    for item_id, repuesto_id, cantidad in partidas:
+        repo.items.append(
+            ItemPedidoCompraDb(
+                id=item_id,
+                pedido_compra_id=pedido_id,
+                repuesto_id=repuesto_id,
+                cantidad_solicitada=cantidad,
+            )
+        )
+    return pedido
+
+
+def recepcion_previa(repo, pedido_id, item_id, ubicacion_id, cantidad, recepcion_id=50):
+    repo.recepciones.append(RecepcionCompraDb(id=recepcion_id, pedido_compra_id=pedido_id))
+    repo.items_recepcion.append(
+        ItemRecepcionCompraDb(
+            id=recepcion_id + 1000,
+            recepcion_id=recepcion_id,
+            item_pedido_compra_id=item_id,
+            ubicacion_id=ubicacion_id,
+            cantidad=cantidad,
+        )
+    )
+
+
+def cuerpo(respuesta):
+    return json.loads(respuesta.body)
+
+
+# ------------------------------------------------------------------------ crear
+
+
+async def test_crear_pedido_queda_creado_manual_y_con_sus_partidas(servicio, repo):
+    pedido = await servicio.crear(
+        {
+            "items": [
+                {"repuesto_id": 1, "cantidad_solicitada": 4},
+                {"repuesto_id": 2, "cantidad_solicitada": 2},
+            ],
+            "motivo": "Faltante en línea 3",
+        },
+        usuario_id=7,
+    )
+
+    assert (pedido.estado, pedido.origen, pedido.urgencia) == ("creado", "manual", "normal")
+    assert pedido.creada_por_usuario_id == 7
+    assert pedido.motivo == "Faltante en línea 3"
+    assert [(i.repuesto.id, i.cantidad_solicitada) for i in pedido.items] == [(1, 4), (2, 2)]
+
+
+async def test_crear_pedido_respeta_la_urgencia_indicada(servicio):
+    pedido = await servicio.crear(
+        {"urgencia": "urgente", "items": [{"repuesto_id": 1, "cantidad_solicitada": 1}]}, 7
+    )
+    assert pedido.urgencia == "urgente"
+
+
+async def test_crear_pedido_con_repuesto_repetido_devuelve_422_y_no_guarda(servicio, repo):
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.crear(
             {
-                "database": {"DB_NAME": base.as_posix()},
-                "auth": configuracion.auth.model_copy(update={"JWT": jwt}),
-                "secrets": {"CLAVE_JWT": "x" * 64},
-            }
+                "items": [
+                    {"repuesto_id": 1, "cantidad_solicitada": 1},
+                    {"repuesto_id": 1, "cantidad_solicitada": 2},
+                ]
+            },
+            7,
         )
+    assert (error.value.codigo_http, error.value.codigo) == (422, "partida_duplicada")
+    assert repo.guardados == []
+
+
+async def test_crear_pedido_con_repuesto_inexistente_devuelve_404_y_no_guarda(servicio, repo):
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.crear({"items": [{"repuesto_id": 999, "cantidad_solicitada": 1}]}, 7)
+    assert (error.value.codigo_http, error.value.codigo) == (404, "repuesto_inexistente")
+    assert repo.guardados == []
+
+
+# ------------------------------------------------------------- listar / obtener
+
+
+async def test_listar_pasa_filtros_al_repositorio_y_devuelve_la_pagina(servicio, repo):
+    pedido_en(repo, "creado", pedido_id=1)
+    pedido_en(repo, "confirmado", pedido_id=2, partidas=((2, 2, 3),))
+
+    pagina = await servicio.listar(offset=0, limit=10, estado="confirmado")
+
+    assert repo.listados == [(0, 10, "confirmado")]
+    assert (pagina["total"], pagina["offset"], pagina["limit"]) == (1, 0, 10)
+    assert [p.id for p in pagina["items"]] == [2]
+
+
+async def test_listar_respeta_offset_y_limit(servicio, repo):
+    for numero in (1, 2, 3):
+        pedido_en(repo, "creado", pedido_id=numero, partidas=((numero, 1, 1),))
+
+    pagina = await servicio.listar(offset=1, limit=1, estado=None)
+
+    assert pagina["total"] == 3
+    assert [p.id for p in pagina["items"]] == [2]
+
+
+async def test_obtener_devuelve_el_pedido_con_sus_partidas(servicio, repo):
+    pedido_en(repo, "creado", partidas=((1, 1, 5), (2, 2, 3)))
+    pedido = await servicio.obtener(1)
+    assert [(i.id, i.cantidad_solicitada) for i in pedido.items] == [(1, 5), (2, 3)]
+
+
+async def test_obtener_pedido_inexistente_devuelve_404(servicio):
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.obtener(999)
+    assert (error.value.codigo_http, error.value.codigo) == (404, "pedido_compra_inexistente")
+
+
+# ------------------------------------------------- transiciones (cada una, válida e inválida)
+
+# operación -> (estado desde el que se permite, estado al que pasa)
+TRANSICIONES = {
+    "asignar": ("creado", "pendiente_revision"),
+    "revisar": ("pendiente_revision", "pendiente_aprobacion"),
+    "aprobar": ("pendiente_aprobacion", "confirmado"),
+    "cancelar": ("pendiente_aprobacion", "cancelado"),
+    "confirmar": ("confirmado", "pendiente_recepcion"),
+}
+
+
+async def ejecutar(servicio, operacion, pedido):
+    if operacion == "asignar":
+        return await servicio.asignar(pedido, {"asignado_a_usuario_id": 3})
+    if operacion == "revisar":
+        return await servicio.revisar(pedido, {}, usuario_id=7)
+    if operacion == "aprobar":
+        return await servicio.aprobar(pedido, {}, usuario_id=7)
+    if operacion == "cancelar":
+        return await servicio.cancelar(pedido, {"motivo": "Ya no se necesita"})
+    return await servicio.confirmar(pedido)
+
+
+@pytest.mark.parametrize("operacion", TRANSICIONES)
+async def test_transicion_valida_cambia_al_estado_siguiente(servicio, repo, operacion):
+    desde, hacia = TRANSICIONES[operacion]
+    pedido = pedido_en(repo, desde)
+
+    resultado = await ejecutar(servicio, operacion, pedido)
+
+    assert resultado.estado == hacia
+    assert repo.pedidos[1].estado == hacia
+
+
+TRANSICIONES_INVALIDAS = [
+    (operacion, estado)
+    for operacion, (desde, _) in TRANSICIONES.items()
+    for estado in ESTADOS
+    if estado != desde
+]
+
+
+@pytest.mark.parametrize("operacion,estado", TRANSICIONES_INVALIDAS)
+async def test_transicion_invalida_devuelve_409_y_no_modifica_el_pedido(
+    servicio, repo, operacion, estado
+):
+    pedido = pedido_en(repo, estado)
+
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await ejecutar(servicio, operacion, pedido)
+
+    assert (error.value.codigo_http, error.value.codigo) == (409, "estado_pedido_invalido")
+    assert pedido.estado == estado
+    assert repo.guardados == []
+
+
+async def test_asignar_guarda_al_responsable(servicio, repo):
+    pedido = pedido_en(repo, "creado")
+    resultado = await servicio.asignar(pedido, {"asignado_a_usuario_id": 3})
+    assert resultado.asignado_a_usuario_id == 3
+
+
+async def test_revisar_registra_quien_reviso_y_cuando(servicio, repo):
+    pedido = pedido_en(repo, "pendiente_revision")
+    resultado = await servicio.revisar(pedido, {"observaciones": "Cantidad OK"}, usuario_id=7)
+    assert resultado.revision_resuelta_por_usuario_id == 7
+    assert resultado.revision_resuelta_en is not None
+    assert resultado.motivo == "Cantidad OK"
+
+
+async def test_aprobar_registra_al_responsable_y_las_observaciones(servicio, repo):
+    pedido = pedido_en(repo, "pendiente_aprobacion")
+    pedido.motivo = "Faltante"
+    resultado = await servicio.aprobar(pedido, {"observaciones": "Aprobado"}, usuario_id=7)
+    assert resultado.revision_resuelta_por_usuario_id == 7
+    assert resultado.motivo == "Faltante\nAprobado"
+
+
+async def test_cancelar_guarda_el_motivo_de_cancelacion(servicio, repo):
+    pedido = pedido_en(repo, "pendiente_aprobacion")
+    resultado = await servicio.cancelar(pedido, {"motivo": "Duplicado"})
+    assert (resultado.estado, resultado.motivo_cancelacion) == ("cancelado", "Duplicado")
+
+
+@pytest.mark.parametrize("estado", ["cancelado", "recibido"])
+async def test_estados_finales_no_admiten_ninguna_transicion(servicio, repo, estado):
+    for operacion in TRANSICIONES:
+        pedido = pedido_en(repo, estado)
+        with pytest.raises(ErrorPedidoCompra) as error:
+            await ejecutar(servicio, operacion, pedido)
+        assert error.value.codigo_http == 409
+
+
+# ----------------------------------------------------------------------- recibir
+
+
+def partida(item_id=1, ubicacion_id=10, cantidad=5):
+    return {"item_pedido_compra_id": item_id, "ubicacion_id": ubicacion_id, "cantidad": cantidad}
+
+
+async def test_recibir_todo_suma_stock_deja_movimiento_y_cierra_el_pedido(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+
+    recepcion = await servicio.recibir(pedido, {"items": [partida(cantidad=5)]}, usuario_id=7)
+
+    assert repo.incrementos == [(1, 10, 5)]
+    assert pedido.estado == "recibido"
+    assert [(i.item_pedido_compra_id, i.cantidad, i.ubicacion.id) for i in recepcion.items] == [
+        (1, 5, 10)
+    ]
+    movimiento = repo.movimientos[0]
+    assert (movimiento.repuesto_id, movimiento.ubicacion_id) == (1, 10)
+    assert movimiento.tipo_movimiento == "recepcion_compra"
+    assert (movimiento.cantidad, movimiento.variacion_fisica, movimiento.variacion_reservada) == (
+        5,
+        5,
+        0,
+    )
+    assert movimiento.realizado_por_usuario_id == 7
+
+
+async def test_recibir_parte_deja_el_pedido_pendiente_de_recepcion(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+
+    await servicio.recibir(pedido, {"items": [partida(cantidad=2)]}, usuario_id=7)
+
+    assert pedido.estado == "pendiente_recepcion"
+    assert repo.incrementos == [(1, 10, 2)]
+
+
+async def test_recibir_el_resto_en_una_segunda_recepcion_cierra_el_pedido(servicio, repo):
+    pedido = pedido_en(repo, "pendiente_recepcion", partidas=((1, 1, 5),))
+    recepcion_previa(repo, 1, item_id=1, ubicacion_id=10, cantidad=2)
+
+    await servicio.recibir(pedido, {"items": [partida(cantidad=3)]}, usuario_id=7)
+
+    assert pedido.estado == "recibido"
+
+
+async def test_recibir_con_varias_partidas_solo_cierra_si_todas_estan_completas(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5), (2, 2, 3)))
+
+    await servicio.recibir(pedido, {"items": [partida(1, 10, 5)]}, usuario_id=7)
+
+    assert pedido.estado == "pendiente_recepcion"
+
+
+async def test_recibir_el_mismo_item_en_dos_ubicaciones_suma_ambas_cantidades(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+
+    await servicio.recibir(
+        pedido, {"items": [partida(1, 10, 3), partida(1, 11, 2)]}, usuario_id=7
     )
 
-    with TestClient(aplicacion) as cliente:
-        cargar_datos(base)
-        yield cliente, base
-
-    load_config(reload=True)
+    assert pedido.estado == "recibido"
+    assert repo.incrementos == [(1, 10, 3), (1, 11, 2)]
 
 
-def sesion(cliente, correo):
-    """Obtiene un token para el usuario indicado."""
-    respuesta = cliente.post(
-        "/auth/token",
-        data={
-            "username": correo,
-            "password": CONTRASENA,
-            "grant_type": "password",
-        },
-    )
+async def test_recibir_mas_de_lo_solicitado_devuelve_409_sin_tocar_el_stock(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
 
-    assert respuesta.status_code == 200, respuesta.text
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida(cantidad=6)]}, usuario_id=7)
 
-    token = respuesta.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    assert (error.value.codigo_http, error.value.codigo) == (409, "recepcion_excedida")
+    assert repo.incrementos == []
+    assert repo.movimientos == []
 
 
-def existencia(base):
-    """Devuelve el stock físico y reservado del repuesto de prueba."""
-    conexion = sqlite3.connect(base)
+async def test_recibir_mas_de_lo_pendiente_tras_una_recepcion_previa_devuelve_409(servicio, repo):
+    pedido = pedido_en(repo, "pendiente_recepcion", partidas=((1, 1, 5),))
+    recepcion_previa(repo, 1, item_id=1, ubicacion_id=10, cantidad=4)
 
-    try:
-        return conexion.execute(
-            """
-            SELECT cantidad_fisica, cantidad_reservada
-            FROM repuestos_x_ubicaciones
-            WHERE repuesto_id = 1 AND ubicacion_id = 1
-            """
-        ).fetchone()
-    finally:
-        conexion.close()
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida(cantidad=2)]}, usuario_id=7)
+
+    assert error.value.codigo == "recepcion_excedida"
+    assert repo.incrementos == []
 
 
-def cantidad_movimientos(base):
-    """Cuenta los movimientos de recepción de compra."""
-    conexion = sqlite3.connect(base)
+@pytest.mark.parametrize("estado", [e for e in ESTADOS if e not in ("confirmado", "pendiente_recepcion")])
+async def test_recibir_en_estado_incorrecto_devuelve_409(servicio, repo, estado):
+    pedido = pedido_en(repo, estado)
 
-    try:
-        return conexion.execute(
-            """
-            SELECT COUNT(*)
-            FROM movimientos_stock
-            WHERE tipo_movimiento = 'recepcion_compra'
-            """
-        ).fetchone()[0]
-    finally:
-        conexion.close()
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida()]}, usuario_id=7)
+
+    assert (error.value.codigo_http, error.value.codigo) == (409, "estado_pedido_invalido")
+    assert repo.incrementos == []
 
 
-def crear_pedido(cliente, headers, cantidad=5):
-    """Crea un pedido con una partida."""
-    return cliente.post(
-        "/api/v0/pedidos-compra",
-        headers=headers,
-        json={
-            "urgencia": "normal",
-            "motivo": "Reposición de stock",
-            "items": [
-                {
-                    "repuesto_id": 1,
-                    "cantidad_solicitada": cantidad,
-                }
-            ],
-        },
-    )
+async def test_recibir_partida_de_otro_pedido_devuelve_404(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida(item_id=777)]}, usuario_id=7)
+
+    assert (error.value.codigo_http, error.value.codigo) == (404, "partida_inexistente")
 
 
-def avanzar_hasta_aprobacion(cliente, headers, pedido_id):
-    """Avanza el pedido hasta el estado pendiente de aprobación."""
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/asignacion",
-        headers=headers,
-        json={"asignado_a_usuario_id": 2},
-    )
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "pendiente_revision"
+@pytest.mark.parametrize("ubicacion_id", [555, 99], ids=["inexistente", "inactiva"])
+async def test_recibir_en_ubicacion_invalida_devuelve_404(servicio, repo, ubicacion_id):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
 
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/revision",
-        headers=headers,
-        json={"observaciones": "Revisión realizada"},
-    )
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "pendiente_aprobacion"
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida(ubicacion_id=ubicacion_id)]}, 7)
+
+    assert (error.value.codigo_http, error.value.codigo) == (404, "ubicacion_inexistente")
+    assert repo.incrementos == []
 
 
-def avanzar_hasta_confirmacion(cliente, headers, pedido_id):
-    """Aprueba el pedido y lo deja listo para recibir."""
-    avanzar_hasta_aprobacion(cliente, headers, pedido_id)
+async def test_recibir_la_misma_partida_y_ubicacion_dos_veces_devuelve_422(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
 
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/aprobacion",
-        headers=headers,
-        json={"observaciones": "Pedido aprobado"},
-    )
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "confirmado"
-
-
-def test_pedidos_compra_requiere_autenticacion(entorno):
-    cliente, _ = entorno
-
-    respuesta = cliente.get("/api/v0/pedidos-compra")
-
-    assert respuesta.status_code == 401
-
-
-def test_empleado_puede_crear_pedido(entorno):
-    cliente, _ = entorno
-    headers = sesion(cliente, "empleado@test.com")
-
-    respuesta = crear_pedido(cliente, headers)
-
-    assert respuesta.status_code == 201, respuesta.text
-    datos = respuesta.json()
-
-    assert datos["id"] > 0
-    assert datos["estado"] == "creado"
-    assert datos["origen"] == "manual"
-    assert len(datos["items"]) == 1
-    assert datos["items"][0]["cantidad_solicitada"] == 5
-
-
-def test_operario_no_puede_crear_pedido(entorno):
-    cliente, _ = entorno
-    headers = sesion(cliente, "operario@test.com")
-
-    respuesta = crear_pedido(cliente, headers)
-
-    assert respuesta.status_code == 403
-
-
-def test_empleado_no_puede_listar_pedidos(entorno):
-    cliente, _ = entorno
-    headers = sesion(cliente, "empleado@test.com")
-
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra",
-        headers=headers,
-    )
-
-    assert respuesta.status_code == 403
-
-
-def test_encargado_y_gerencia_pueden_listar(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    crear_pedido(cliente, empleado)
-
-    for correo in ("encargado@test.com", "gerencia@test.com"):
-        headers = sesion(cliente, correo)
-        respuesta = cliente.get(
-            "/api/v0/pedidos-compra",
-            headers=headers,
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(
+            pedido, {"items": [partida(cantidad=1), partida(cantidad=2)]}, usuario_id=7
         )
 
-        assert respuesta.status_code == 200, respuesta.text
-        datos = respuesta.json()
-
-        assert len(datos["items"]) == 1
-        assert datos["total"] == 1
-        assert datos["offset"] == 0
-        assert datos["limit"] == 50
+    assert (error.value.codigo_http, error.value.codigo) == (422, "partida_duplicada")
 
 
-def test_obtener_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    headers = sesion(cliente, "encargado@test.com")
+async def test_recibir_con_existencia_que_no_se_actualiza_devuelve_409(servicio, repo):
+    pedido = pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+    repo.stock_actualiza = False
 
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra/999",
-        headers=headers,
+    with pytest.raises(ErrorPedidoCompra) as error:
+        await servicio.recibir(pedido, {"items": [partida()]}, usuario_id=7)
+
+    assert (error.value.codigo_http, error.value.codigo) == (409, "existencia_inconsistente")
+    assert repo.movimientos == []
+
+
+# ---------------------------------------- endpoints (llamados como funciones, sin app)
+
+# endpoint -> argumentos extra, además de pedido_id, usuario y servicio
+ENDPOINTS_CON_PEDIDO = {
+    "obtener": (router.obtener_pedido_compra, {}),
+    "asignar": (router.asignar_pedido_compra, {"datos": AsignarPedidoCompraDto(asignado_a_usuario_id=3)}),
+    "revisar": (router.revisar_pedido_compra, {"datos": RevisarPedidoCompraDto()}),
+    "aprobar": (router.aprobar_pedido_compra, {"datos": RevisarPedidoCompraDto()}),
+    "cancelar": (router.cancelar_pedido_compra, {"datos": CancelarPedidoCompraDto(motivo="x")}),
+    "confirmar": (router.confirmar_pedido_compra, {}),
+    "recepcion": (
+        router.registrar_recepcion_compra,
+        {"datos": RecepcionCompraCreateDto(items=[partida()])},
+    ),
+}
+
+
+@pytest.mark.parametrize("nombre", ENDPOINTS_CON_PEDIDO)
+async def test_endpoint_con_pedido_inexistente_responde_404(servicio, nombre):
+    funcion, extra = ENDPOINTS_CON_PEDIDO[nombre]
+
+    respuesta = await funcion(
+        pedido_id=999, usuario=usuario_con_rol("encargado_mantenimiento"), servicio=servicio, **extra
     )
 
     assert respuesta.status_code == 404
-
-
-def test_listado_puede_filtrar_por_estado(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    crear_pedido(cliente, empleado)
-
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra",
-        headers=encargado,
-        params={"estado": "creado"},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["total"] == 1
-
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra",
-        headers=encargado,
-        params={"estado": "recibido"},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["total"] == 0
-
-
-def test_no_se_puede_asignar_un_pedido_en_estado_incorrecto(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/revision",
-        headers=encargado,
-        json={},
-    )
-
-    assert respuesta.status_code == 409
-
-
-def test_encargado_puede_asignar_pedido(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/asignacion",
-        headers=encargado,
-        json={"asignado_a_usuario_id": 2},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "pendiente_revision"
-    assert respuesta.json()["asignado_a_usuario_id"] == 2
-
-
-def test_encargado_puede_revisar_pedido(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-
-    asignacion = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/asignacion",
-        headers=encargado,
-        json={"asignado_a_usuario_id": 2},
-    )
-    assert asignacion.status_code == 200, asignacion.text
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/revision",
-        headers=encargado,
-        json={"observaciones": "Revisión aprobada"},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "pendiente_aprobacion"
-
-
-def test_encargado_puede_aprobar_pedido(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-    avanzar_hasta_aprobacion(cliente, encargado, pedido["id"])
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/aprobacion",
-        headers=encargado,
-        json={"observaciones": "Aprobado"},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "confirmado"
-
-
-def test_encargado_puede_recibir_y_actualizar_stock(entorno):
-    cliente, base = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado, cantidad=5).json()
-    pedido_id = pedido["id"]
-
-    avanzar_hasta_confirmacion(cliente, encargado, pedido_id)
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/confirmacion",
-        headers=encargado,
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "pendiente_recepcion"
-
-    item_id = pedido["items"][0]["id"]
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/recepciones",
-        headers=encargado,
-        json={
-            "notas": "Recepción parcial",
-            "items": [
-                {
-                    "item_pedido_compra_id": item_id,
-                    "ubicacion_id": 1,
-                    "cantidad": 2,
-                }
-            ],
-        },
-    )
-
-    assert respuesta.status_code == 201, respuesta.text
-    assert respuesta.json()["pedido_compra_id"] == pedido_id
-    assert existencia(base) == (12, 0)
-    assert cantidad_movimientos(base) == 1
-
-    detalle = cliente.get(
-        f"/api/v0/pedidos-compra/{pedido_id}",
-        headers=encargado,
-    )
-
-    assert detalle.status_code == 200, detalle.text
-    assert detalle.json()["estado"] == "pendiente_recepcion"
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/recepciones",
-        headers=encargado,
-        json={
-            "notas": "Recepción final",
-            "items": [
-                {
-                    "item_pedido_compra_id": item_id,
-                    "ubicacion_id": 1,
-                    "cantidad": 3,
-                }
-            ],
-        },
-    )
-
-    assert respuesta.status_code == 201, respuesta.text
-    assert existencia(base) == (15, 0)
-    assert cantidad_movimientos(base) == 2
-
-    detalle = cliente.get(
-        f"/api/v0/pedidos-compra/{pedido_id}",
-        headers=encargado,
-    )
-
-    assert detalle.status_code == 200, detalle.text
-    assert detalle.json()["estado"] == "recibido"
-
-
-def test_no_se_puede_recibir_mas_de_lo_solicitado(entorno):
-    cliente, base = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado, cantidad=5).json()
-    pedido_id = pedido["id"]
-
-    avanzar_hasta_confirmacion(cliente, encargado, pedido_id)
-
-    item_id = pedido["items"][0]["id"]
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/recepciones",
-        headers=encargado,
-        json={
-            "items": [
-                {
-                    "item_pedido_compra_id": item_id,
-                    "ubicacion_id": 1,
-                    "cantidad": 6,
-                }
-            ],
-        },
-    )
-
-    assert respuesta.status_code == 409
-    assert existencia(base) == (10, 0)
-    assert cantidad_movimientos(base) == 0
-
-
-def test_empleado_no_puede_registrar_recepcion(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/1/recepciones",
-        headers=empleado,
-        json={"items": []},
-    )
-
-    assert respuesta.status_code == 403
-
-
-def test_no_se_puede_cancelar_pedido_en_estado_creado(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/cancelacion",
-        headers=encargado,
-        json={"motivo": "Ya no se necesita"},
-    )
-
-    assert respuesta.status_code == 409
-
-
-def test_crear_pedido_con_datos_invalidos_devuelve_422(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra",
-        headers=empleado,
-        json={"urgencia": "normal", "items": []},
-    )
-
-    assert respuesta.status_code == 422
-
-
-def test_filtrar_por_estado_inexistente_devuelve_422(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
-
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra",
-        headers=encargado,
-        params={"estado": "inexistente"},
-    )
-
-    assert respuesta.status_code == 422
-
-
-def test_listado_respeta_offset_y_limit(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    crear_pedido(cliente, empleado)
-    crear_pedido(cliente, empleado)
-    crear_pedido(cliente, empleado)
-
-    respuesta = cliente.get(
-        "/api/v0/pedidos-compra",
-        headers=encargado,
-        params={"offset": 1, "limit": 1},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    datos = respuesta.json()
-
-    assert len(datos["items"]) == 1
-    assert datos["total"] == 3
-    assert datos["offset"] == 1
-    assert datos["limit"] == 1
-
-
-def test_asignar_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/999/asignacion",
-        headers=encargado,
-        json={"asignado_a_usuario_id": 2},
-    )
-
-    assert respuesta.status_code == 404
-
-
-def test_revisar_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/999/revision",
-        headers=encargado,
-        json={},
-    )
-
-    assert respuesta.status_code == 404
-
-
-def test_aprobar_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/999/aprobacion",
-        headers=encargado,
-        json={},
-    )
-
-    assert respuesta.status_code == 404
-
-
-def test_encargado_puede_cancelar_pedido_pendiente(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-    avanzar_hasta_aprobacion(cliente, encargado, pedido["id"])
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/cancelacion",
-        headers=encargado,
-        json={"motivo": "Ya no se necesita"},
-    )
-
-    assert respuesta.status_code == 200, respuesta.text
-    assert respuesta.json()["estado"] == "cancelado"
-
-
-def test_confirmar_pedido_en_estado_incorrecto_devuelve_409(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/confirmacion",
-        headers=encargado,
-    )
-
-    assert respuesta.status_code == 409
-
-
-def test_recibir_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
-
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/999/recepciones",
-        headers=encargado,
-        json={
-            "items": [
-                {
-                    "item_pedido_compra_id": 1,
-                    "ubicacion_id": 1,
-                    "cantidad": 1,
-                }
-            ]
-        },
-    )
-
-    assert respuesta.status_code == 404
-
-
-def test_recibir_pedido_en_estado_incorrecto_devuelve_409(entorno):
-    cliente, base = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-    item_id = pedido["items"][0]["id"]
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/recepciones",
-        headers=encargado,
-        json={
-            "items": [
-                {
-                    "item_pedido_compra_id": item_id,
-                    "ubicacion_id": 1,
-                    "cantidad": 1,
-                }
-            ]
-        },
-    )
-
-    assert respuesta.status_code == 409
-    assert existencia(base) == (10, 0)
-    assert cantidad_movimientos(base) == 0
-
-
-
-# ============================================================
-# Tests específicos del caso de uso CUN-03
-# ============================================================
-
-# Reutilizamos las pruebas existentes de transiciones válidas,
-# pero también las identificamos con el prefijo requerido.
-test_cun03_asignacion_valida = test_encargado_puede_asignar_pedido
-test_cun03_revision_valida = test_encargado_puede_revisar_pedido
-test_cun03_aprobacion_valida = test_encargado_puede_aprobar_pedido
-test_cun03_cancelacion_valida = test_encargado_puede_cancelar_pedido_pendiente
+    assert cuerpo(respuesta)["codigo"] == "pedido_compra_inexistente"
 
 
 @pytest.mark.parametrize(
-    "accion",
-    ["asignacion", "revision", "aprobacion", "cancelacion"],
+    "funcion,estado_invalido,extra",
+    [
+        (router.asignar_pedido_compra, "recibido", {"datos": AsignarPedidoCompraDto(asignado_a_usuario_id=3)}),
+        (router.revisar_pedido_compra, "creado", {"datos": RevisarPedidoCompraDto()}),
+        (router.aprobar_pedido_compra, "creado", {"datos": RevisarPedidoCompraDto()}),
+        (router.cancelar_pedido_compra, "creado", {"datos": CancelarPedidoCompraDto(motivo="x")}),
+        (router.confirmar_pedido_compra, "creado", {}),
+        (
+            router.registrar_recepcion_compra,
+            "creado",
+            {"datos": RecepcionCompraCreateDto(items=[partida()])},
+        ),
+    ],
+    ids=["asignar", "revisar", "aprobar", "cancelar", "confirmar", "recepcion"],
 )
-def test_cun03_transicion_invalida_devuelve_409_sin_modificar(
-    entorno, accion
+async def test_endpoint_con_estado_invalido_responde_409_y_hace_rollback(
+    servicio, repo, funcion, estado_invalido, extra
 ):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
+    pedido_en(repo, estado_invalido)
 
-    pedido = crear_pedido(cliente, empleado).json()
-    pedido_id = pedido["id"]
+    respuesta = await funcion(
+        pedido_id=1, usuario=usuario_con_rol("encargado_mantenimiento"), servicio=servicio, **extra
+    )
 
-    if accion == "asignacion":
-        primera = cliente.post(
-            f"/api/v0/pedidos-compra/{pedido_id}/asignacion",
-            headers=encargado,
-            json={"asignado_a_usuario_id": 2},
-        )
-        assert primera.status_code == 200
+    assert respuesta.status_code == 409
+    assert cuerpo(respuesta)["codigo"] == "estado_pedido_invalido"
+    assert repo.sesion.rollbacks == 1
 
-        payload = {"asignado_a_usuario_id": 2}
 
-    elif accion == "revision":
-        payload = {"observaciones": "Revisión"}
+async def test_endpoint_crear_usa_el_id_del_usuario_autenticado(servicio):
+    datos = PedidoCompraCreateDto(items=[{"repuesto_id": 1, "cantidad_solicitada": 2}])
 
-    elif accion == "aprobacion":
-        payload = {"observaciones": "Aprobación"}
+    pedido = await router.crear_pedido_compra(
+        datos=datos, usuario=usuario_con_rol("empleado_mantenimiento"), servicio=servicio
+    )
 
+    assert pedido.creada_por_usuario_id == 7
+    assert pedido.estado == "creado"
+
+
+async def test_endpoint_crear_con_repuesto_inexistente_responde_404_y_hace_rollback(servicio, repo):
+    datos = PedidoCompraCreateDto(items=[{"repuesto_id": 999, "cantidad_solicitada": 2}])
+
+    respuesta = await router.crear_pedido_compra(
+        datos=datos, usuario=usuario_con_rol("empleado_mantenimiento"), servicio=servicio
+    )
+
+    assert respuesta.status_code == 404
+    assert repo.sesion.rollbacks == 1
+
+
+async def test_endpoint_aprobar_ok_no_hace_rollback(servicio, repo):
+    pedido_en(repo, "pendiente_aprobacion")
+
+    pedido = await router.aprobar_pedido_compra(
+        pedido_id=1,
+        datos=RevisarPedidoCompraDto(),
+        usuario=usuario_con_rol("encargado_mantenimiento"),
+        servicio=servicio,
+    )
+
+    assert pedido.estado == "confirmado"
+    assert repo.sesion.rollbacks == 0
+
+
+async def test_endpoint_recepcion_excedida_responde_409_y_hace_rollback(servicio, repo):
+    pedido_en(repo, "confirmado", partidas=((1, 1, 5),))
+
+    respuesta = await router.registrar_recepcion_compra(
+        pedido_id=1,
+        datos=RecepcionCompraCreateDto(items=[partida(cantidad=6)]),
+        usuario=usuario_con_rol("encargado_mantenimiento"),
+        servicio=servicio,
+    )
+
+    assert respuesta.status_code == 409
+    assert cuerpo(respuesta)["codigo"] == "recepcion_excedida"
+    assert repo.sesion.rollbacks == 1
+
+
+# --------------------------------------- permisos, sobre la dependencia de autorización
+
+LECTURA = {"encargado_mantenimiento", "gerencia_administracion"}
+CREACION = {"empleado_mantenimiento", "encargado_mantenimiento"}
+GESTION = {"encargado_mantenimiento"}
+
+# endpoint -> roles que la matriz de permisos (docs/actores.md, CUN-03) deja pasar
+PERMISOS = {
+    router.listar_pedidos_compra: LECTURA,
+    router.obtener_pedido_compra: LECTURA,
+    router.crear_pedido_compra: CREACION,
+    router.asignar_pedido_compra: GESTION,
+    router.revisar_pedido_compra: GESTION,
+    router.aprobar_pedido_compra: GESTION,
+    router.cancelar_pedido_compra: GESTION,
+    router.confirmar_pedido_compra: GESTION,
+    router.registrar_recepcion_compra: GESTION,
+}
+
+
+def dependencia_de(endpoint):
+    return inspect.signature(endpoint).parameters["usuario"].default.dependency
+
+
+@pytest.mark.parametrize("endpoint", PERMISOS, ids=lambda e: e.__name__)
+@pytest.mark.parametrize("rol", ROLES)
+async def test_cada_endpoint_deja_pasar_solo_a_los_roles_permitidos(endpoint, rol):
+    dependencia = dependencia_de(endpoint)
+    usuario = usuario_con_rol(rol)
+
+    if rol in PERMISOS[endpoint]:
+        assert await dependencia(usuario=usuario) is usuario
     else:
-        payload = {"motivo": "Cancelación"}
-
-    antes = cliente.get(
-        f"/api/v0/pedidos-compra/{pedido_id}",
-        headers=encargado,
-    )
-    assert antes.status_code == 200
-    estado_anterior = antes.json()["estado"]
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido_id}/{accion}",
-        headers=encargado,
-        json=payload,
-    )
-
-    assert respuesta.status_code == 409
-
-    despues = cliente.get(
-        f"/api/v0/pedidos-compra/{pedido_id}",
-        headers=encargado,
-    )
-    assert despues.status_code == 200
-    assert despues.json()["estado"] == estado_anterior
+        with pytest.raises(HTTPException) as error:
+            await dependencia(usuario=usuario)
+        assert error.value.status_code == 403
 
 
-def test_cun03_cancelacion_sin_motivo_devuelve_422(entorno):
-    cliente, _ = entorno
-    empleado = sesion(cliente, "empleado@test.com")
-    encargado = sesion(cliente, "encargado@test.com")
-
-    pedido = crear_pedido(cliente, empleado).json()
-    avanzar_hasta_aprobacion(cliente, encargado, pedido["id"])
-
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/{pedido['id']}/cancelacion",
-        headers=encargado,
-        json={},
-    )
-
-    assert respuesta.status_code == 422
-
-    detalle = cliente.get(
-        f"/api/v0/pedidos-compra/{pedido['id']}",
-        headers=encargado,
-    )
-    assert detalle.json()["estado"] == "pendiente_aprobacion"
+@pytest.mark.parametrize("endpoint", PERMISOS, ids=lambda e: e.__name__)
+async def test_un_usuario_sin_roles_recibe_403(endpoint):
+    with pytest.raises(HTTPException) as error:
+        await dependencia_de(endpoint)(usuario=SimpleNamespace(id=7, roles=[]))
+    assert error.value.status_code == 403
 
 
-def test_cun03_cancelacion_pedido_inexistente_devuelve_404(entorno):
-    cliente, _ = entorno
-    encargado = sesion(cliente, "encargado@test.com")
+@pytest.mark.parametrize("endpoint", PERMISOS, ids=lambda e: e.__name__)
+async def test_cada_endpoint_exige_estar_autenticado(endpoint):
+    """La dependencia de rol se apoya en ``obtener_usuario_actual``, que responde 401 sin sesión."""
+    dependencia = dependencia_de(endpoint)
+    parametro = inspect.signature(dependencia).parameters["usuario"].default
+    assert parametro.dependency is obtener_usuario_actual
 
-    respuesta = cliente.post(
-        "/api/v0/pedidos-compra/999/cancelacion",
-        headers=encargado,
-        json={"motivo": "Prueba"},
-    )
+    with pytest.raises(HTTPException) as error:
+        await obtener_usuario_actual(None)
+    assert error.value.status_code == 401
 
-    assert respuesta.status_code == 404
+
+# ---------------------------------------------------- validaciones de entrada (422)
 
 
 @pytest.mark.parametrize(
-    "accion,payload",
+    "datos",
     [
-        ("asignacion", {"asignado_a_usuario_id": 2}),
-        ("revision", {"observaciones": "Prueba"}),
-        ("aprobacion", {"observaciones": "Prueba"}),
-        ("cancelacion", {"motivo": "Prueba"}),
+        {"items": []},
+        {},
+        {"items": [{"repuesto_id": 0, "cantidad_solicitada": 1}]},
+        {"items": [{"repuesto_id": 1, "cantidad_solicitada": 0}]},
+        {"items": [{"repuesto_id": 1, "cantidad_solicitada": -3}]},
+        {"urgencia": "inmediata", "items": [{"repuesto_id": 1, "cantidad_solicitada": 1}]},
     ],
+    ids=["sin_partidas", "sin_items", "repuesto_cero", "cantidad_cero", "cantidad_negativa", "urgencia_invalida"],
 )
-def test_cun03_operaciones_sin_autenticacion_devuelven_401(
-    entorno, accion, payload
-):
-    cliente, _ = entorno
+def test_crear_pedido_con_datos_invalidos_no_valida(datos):
+    with pytest.raises(ValidationError):
+        PedidoCompraCreateDto.model_validate(datos)
 
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/999/{accion}",
-        json=payload,
-    )
 
-    assert respuesta.status_code == 401
+@pytest.mark.parametrize("motivo", [None, ""])
+def test_cancelar_sin_motivo_no_valida(motivo):
+    datos = {} if motivo is None else {"motivo": motivo}
+    with pytest.raises(ValidationError):
+        CancelarPedidoCompraDto.model_validate(datos)
+
+
+@pytest.mark.parametrize("usuario_id", [0, -1, "abc"])
+def test_asignar_con_responsable_invalido_no_valida(usuario_id):
+    with pytest.raises(ValidationError):
+        AsignarPedidoCompraDto.model_validate({"asignado_a_usuario_id": usuario_id})
 
 
 @pytest.mark.parametrize(
-    "correo",
-    ["empleado@test.com", "gerencia@test.com"],
-)
-@pytest.mark.parametrize(
-    "accion,payload",
+    "datos",
     [
-        ("asignacion", {"asignado_a_usuario_id": 2}),
-        ("revision", {"observaciones": "Prueba"}),
-        ("aprobacion", {"observaciones": "Prueba"}),
-        ("cancelacion", {"motivo": "Prueba"}),
+        {"items": []},
+        {"items": [{"item_pedido_compra_id": 1, "ubicacion_id": 10, "cantidad": 0}]},
+        {"items": [{"item_pedido_compra_id": 0, "ubicacion_id": 10, "cantidad": 1}]},
+        {"items": [{"item_pedido_compra_id": 1, "ubicacion_id": 0, "cantidad": 1}]},
+        {"delegada_a_usuario_id": 0, "items": [{"item_pedido_compra_id": 1, "ubicacion_id": 10, "cantidad": 1}]},
     ],
+    ids=["sin_partidas", "cantidad_cero", "item_cero", "ubicacion_cero", "delegado_cero"],
 )
-def test_cun03_rol_no_autorizado_devuelve_403(
-    entorno, correo, accion, payload
-):
-    cliente, _ = entorno
-    headers = sesion(cliente, correo)
+def test_recepcion_con_datos_invalidos_no_valida(datos):
+    with pytest.raises(ValidationError):
+        RecepcionCompraCreateDto.model_validate(datos)
 
-    respuesta = cliente.post(
-        f"/api/v0/pedidos-compra/999/{accion}",
-        headers=headers,
-        json=payload,
-    )
 
-    assert respuesta.status_code == 403
+def test_filtrar_por_estado_inexistente_no_valida():
+    adaptador = TypeAdapter(EstadoPedidoDto)
+    for estado in ESTADOS:
+        assert adaptador.validate_python(estado) == estado
+    with pytest.raises(ValidationError):
+        adaptador.validate_python("archivado")
+
+
+@pytest.mark.parametrize(
+    "parametro,invalido,valido",
+    [("offset", -1, 0), ("limit", 0, 1), ("limit", 101, 100)],
+)
+def test_paginacion_del_listado_tiene_limites(parametro, invalido, valido):
+    consulta = inspect.signature(router.listar_pedidos_compra).parameters[parametro].default
+    adaptador = TypeAdapter(Annotated[int, *consulta.metadata])
+
+    assert adaptador.validate_python(valido) == valido
+    with pytest.raises(ValidationError):
+        adaptador.validate_python(invalido)
