@@ -65,6 +65,31 @@ export interface UbicacionCreateDto {
   descripcion?: string | null;
 }
 
+export type TipoMovimiento =
+  | 'entrada'
+  | 'recepcion_compra'
+  | 'salida'
+  | 'reserva'
+  | 'liberacion'
+  | 'consumo';
+
+/** Movimiento de stock del contrato v0: una línea de la historia del repuesto (RN-06). */
+export interface MovimientoStockDto {
+  id: number;
+  repuesto: { id: number; codigo: string; nombre: string };
+  ubicacion: UbicacionResumenDto;
+  tipo_movimiento: TipoMovimiento;
+  cantidad: number;
+  variacion_fisica: number;
+  variacion_reservada: number;
+  realizado_por_usuario_id: number;
+  ocurrido_en: string;
+  motivo?: string | null;
+  pedido_compra_id?: number | null;
+  reparacion_id?: number | null;
+  reserva_id?: number | null;
+}
+
 /** Cuerpo de error del contrato v0 (`ErrorResponseDto`). */
 export interface ErrorApiDto {
   codigo: string;

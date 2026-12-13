@@ -1,7 +1,9 @@
 """Consultas de persistencia del catálogo de máquinas."""
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.db_models.catalogo import RepuestoDb, TipoMaquinaXRepuestoDb
 
 
 class RepositorioMaquinas:
@@ -27,3 +29,26 @@ class RepositorioMaquinas:
         await self.sesion.flush()
         await self.sesion.refresh(entidad)
         return entidad
+
+    async def repuestos_de_tipo(self, tipo_id: int):
+        """Devuelve (cantidad mínima, repuesto) de la lista del tipo, ordenada por código."""
+        consulta = (
+            select(TipoMaquinaXRepuestoDb.cantidad_minima, RepuestoDb)
+            .join(RepuestoDb, RepuestoDb.id == TipoMaquinaXRepuestoDb.repuesto_id)
+            .where(TipoMaquinaXRepuestoDb.tipo_maquina_id == tipo_id)
+            .order_by(RepuestoDb.codigo)
+        )
+        return (await self.sesion.execute(consulta)).all()
+
+    async def reemplazar_repuestos_de_tipo(self, tipo_id: int, items: list[dict]) -> None:
+        """Deja como lista del tipo exactamente los items recibidos, dentro de la misma transacción."""
+        await self.sesion.execute(
+            delete(TipoMaquinaXRepuestoDb).where(TipoMaquinaXRepuestoDb.tipo_maquina_id == tipo_id)
+        )
+        self.sesion.add_all(
+            TipoMaquinaXRepuestoDb(
+                tipo_maquina_id=tipo_id, repuesto_id=item["repuesto_id"], cantidad_minima=item["cantidad_minima"]
+            )
+            for item in items
+        )
+        await self.sesion.flush()

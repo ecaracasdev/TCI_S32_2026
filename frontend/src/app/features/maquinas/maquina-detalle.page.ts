@@ -1,4 +1,5 @@
-import { Component, DestroyRef, inject, signal } from '@angular/core';
+import { Component, DestroyRef, computed, inject, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
@@ -7,8 +8,16 @@ import { HlmBadgeImports } from '@shared/ui/badge';
 import { HlmButtonImports } from '@shared/ui/button';
 import { HlmCardImports } from '@shared/ui/card';
 import { environment } from '../../../environments/environment';
+import { RepuestoDto } from '../repuestos/repuestos.models';
+import { RepuestosService } from '../repuestos/repuestos.service';
+import { ListaRepuestosTipoComponent } from './lista-repuestos-tipo.component';
 import { ESTADOS_MAQUINA, MAQUINAS_CONFIG } from './maquinas.config';
-import { MaquinaDto, TipoMaquinaDto } from './maquinas.models';
+import {
+  MaquinaDto,
+  RepuestoDeTipoCreateDto,
+  RepuestoDeTipoDto,
+  TipoMaquinaDto,
+} from './maquinas.models';
 import { MaquinasService } from './maquinas.service';
 
 type Carga = 'cargando' | 'listo' | 'error';
@@ -16,7 +25,14 @@ type Carga = 'cargando' | 'listo' | 'error';
 @Component({
   selector: 'app-maquina-detalle-page',
   standalone: true,
-  imports: [RouterLink, FormsModule, HlmBadgeImports, HlmButtonImports, HlmCardImports],
+  imports: [
+    RouterLink,
+    FormsModule,
+    HlmBadgeImports,
+    HlmButtonImports,
+    HlmCardImports,
+    ListaRepuestosTipoComponent,
+  ],
   templateUrl: './maquina-detalle.page.html',
 })
 export class MaquinaDetallePage {
@@ -24,6 +40,7 @@ export class MaquinaDetallePage {
   private readonly destroyRef = inject(DestroyRef);
   private readonly ruta = inject(ActivatedRoute);
   private readonly sesion = inject(SessionService);
+  private readonly repuestos = inject(RepuestosService);
 
   protected readonly config = MAQUINAS_CONFIG;
   protected readonly esDemo = environment.useMockData;
@@ -32,6 +49,21 @@ export class MaquinaDetallePage {
   protected readonly guardando = signal(false);
   protected readonly mensajeEdicion = signal('');
   protected readonly tipos = signal<TipoMaquinaDto[]>([]);
+
+  /** Lista de repuestos del tipo, tal como está guardada. */
+  protected readonly listaGuardada = signal<RepuestoDeTipoDto[]>([]);
+  protected readonly cargaLista = signal<Carga>('cargando');
+  /** Lo que se está editando; solo la usa quien puede modificar la lista. */
+  protected readonly borrador = signal<RepuestoDeTipoCreateDto[]>([]);
+  protected readonly catalogo = signal<RepuestoDto[]>([]);
+  protected readonly guardandoLista = signal(false);
+  protected readonly mensajeLista = signal('');
+  protected readonly errorLista = signal('');
+  protected readonly listaModificada = computed(() => {
+    const guardada = this.listaGuardada().map((i) => `${i.repuesto.id}:${i.cantidad_minima}`).sort();
+    const editada = this.borrador().map((i) => `${i.repuesto_id}:${i.cantidad_minima}`).sort();
+    return guardada.join('|') !== editada.join('|');
+  });
   protected codigoEdicion = '';
   protected serieEdicion = '';
   protected estadoEdicion = '';
@@ -48,6 +80,10 @@ export class MaquinaDetallePage {
       this.servicio.listarTipos().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
         next: (tipos) => this.tipos.set(tipos),
         error: () => this.mensajeEdicion.set('No se pudieron cargar los tipos.'),
+      });
+      this.repuestos.listar().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        next: (repuestos) => this.catalogo.set(repuestos),
+        error: () => this.errorLista.set('No se pudieron cargar los repuestos para elegir.'),
       });
     }
   }
@@ -73,9 +109,55 @@ export class MaquinaDetallePage {
             this.fechaEdicion = '';
           }
           this.carga.set('listo');
+          this.cargarLista(maquina.tipo_maquina_id);
         },
         error: () => this.carga.set('error'),
       });
+  }
+
+  /** La lista falla por separado: si no carga, los datos de la máquina se siguen viendo. */
+  protected cargarLista(tipoId: number | undefined = this.maquina()?.tipo_maquina_id): void {
+    if (tipoId === undefined) return;
+    this.cargaLista.set('cargando');
+    this.servicio.listarRepuestosDeTipo(tipoId).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (lista) => {
+        this.listaGuardada.set(lista);
+        this.borrador.set(this.comoDatos(lista));
+        this.cargaLista.set('listo');
+      },
+      error: () => this.cargaLista.set('error'),
+    });
+  }
+
+  protected descartarLista(): void {
+    this.borrador.set(this.comoDatos(this.listaGuardada()));
+    this.errorLista.set('');
+    this.mensajeLista.set('');
+  }
+
+  protected guardarLista(): void {
+    const maquina = this.maquina();
+    if (!maquina || this.guardandoLista()) return;
+    this.guardandoLista.set(true);
+    this.errorLista.set('');
+    this.mensajeLista.set('');
+    this.servicio.reemplazarRepuestosDeTipo(maquina.tipo_maquina_id, this.borrador()).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (lista) => {
+        this.listaGuardada.set(lista);
+        this.borrador.set(this.comoDatos(lista));
+        this.mensajeLista.set(this.config.repuestosDelTipo.exito);
+        this.guardandoLista.set(false);
+      },
+      error: (error: unknown) => {
+        const detalle = error instanceof HttpErrorResponse ? (error.error as { mensaje?: string } | null)?.mensaje : null;
+        this.errorLista.set(detalle ?? this.config.repuestosDelTipo.errorGuardar);
+        this.guardandoLista.set(false);
+      },
+    });
+  }
+
+  private comoDatos(lista: RepuestoDeTipoDto[]): RepuestoDeTipoCreateDto[] {
+    return lista.map((item) => ({ repuesto_id: item.repuesto.id, cantidad_minima: item.cantidad_minima }));
   }
 
   protected guardar(): void {

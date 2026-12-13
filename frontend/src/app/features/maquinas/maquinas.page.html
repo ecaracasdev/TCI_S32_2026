@@ -19,18 +19,29 @@
         @if (mensajeFormulario()) {
           <p role="status">{{ mensajeFormulario() }}</p>
         }
-        <form (ngSubmit)="crearTipo()" class="flex flex-wrap items-end gap-3">
-          <label>Nuevo tipo
-            <input hlmInput name="tipo" [(ngModel)]="tipoNuevo" required maxlength="100" />
-          </label>
-          <button hlmBtn type="submit" [disabled]="guardando() || !tipoNuevo.trim()">Crear tipo</button>
+        <form (ngSubmit)="crearTipo()" class="flex flex-col gap-3">
+          <div class="flex flex-wrap items-end gap-3">
+            <label>Nuevo tipo
+              <input hlmInput name="tipo" [(ngModel)]="tipoNuevo" required maxlength="100" />
+            </label>
+            <button hlmBtn type="submit" [disabled]="guardando() || !tipoNuevo.trim()">Crear tipo</button>
+          </div>
+          <fieldset class="flex flex-col gap-2">
+            <legend class="text-sm font-medium">{{ config.repuestosDelTipo.titulo }} (opcional)</legend>
+            <app-lista-repuestos-tipo
+              [catalogo]="catalogo()"
+              [items]="repuestosNuevoTipo()"
+              [deshabilitado]="guardando()"
+              (cambio)="repuestosNuevoTipo.set($event)"
+            />
+          </fieldset>
         </form>
         <form (ngSubmit)="crearMaquina()" class="flex flex-wrap items-end gap-3">
           <label>Código
             <input hlmInput name="codigo" [(ngModel)]="codigoNuevo" required maxlength="100" />
           </label>
           <label>Tipo
-            <select hlmInput name="tipoId" [(ngModel)]="idTipoNuevo" required>
+            <select hlmInput name="tipoId" [ngModel]="idTipoNuevo" (ngModelChange)="elegirTipo($event)" required>
               <option [ngValue]="0">Seleccionar</option>
               @for (tipo of tiposDisponibles(); track tipo.id) {
                 <option [ngValue]="tipo.id">{{ tipo.nombre }}</option>
@@ -43,7 +54,19 @@
           <label>Fecha de instalación
             <input hlmInput type="datetime-local" name="fecha" [(ngModel)]="fechaNueva" />
           </label>
-          <button hlmBtn type="submit" [disabled]="guardando() || !codigoNuevo.trim() || !idTipoNuevo">Crear máquina</button>
+          @if (idTipoNuevo) {
+            <fieldset class="flex w-full flex-col gap-2">
+              <legend class="text-sm font-medium">{{ config.repuestosDelTipo.titulo }} de la máquina</legend>
+              <p class="text-sm text-muted-foreground">La lista es del tipo: si la cambiás, se guarda para todas las máquinas de ese tipo.</p>
+              <app-lista-repuestos-tipo
+                [catalogo]="catalogo()"
+                [items]="listaTipoElegido()"
+                [deshabilitado]="guardando() || cargandoListaTipo()"
+                (cambio)="listaTipoElegido.set($event)"
+              />
+            </fieldset>
+          }
+          <button hlmBtn type="submit" [disabled]="guardando() || cargandoListaTipo() || !codigoNuevo.trim() || !idTipoNuevo">Crear máquina</button>
         </form>
       </div>
     </section>

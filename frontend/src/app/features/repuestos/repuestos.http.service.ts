@@ -4,6 +4,7 @@ import { Observable, map } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import {
   LIMITE_LISTADO,
+  MovimientoStockDto,
   Pagina,
   RepuestoCreateDto,
   RepuestoDto,
@@ -46,5 +47,12 @@ export class RepuestosHttpService extends RepuestosService {
 
   crearUbicacion(datos: UbicacionCreateDto): Observable<UbicacionDto> {
     return this.http.post<UbicacionDto>(`${this.url}/ubicaciones`, datos);
+  }
+
+  listarMovimientos(repuestoId: number): Observable<MovimientoStockDto[]> {
+    const params = new HttpParams().set('repuesto_id', repuestoId).set('limit', LIMITE_LISTADO);
+    return this.http
+      .get<Pagina<MovimientoStockDto>>(`${this.url}/stock/movimientos`, { params })
+      .pipe(map((pagina) => pagina.items));
   }
 }

@@ -11,15 +11,17 @@ from autorizacion_roles import requiere_rol
 from db.database import get_db
 from db.db_models.catalogo import MaquinaDb, TipoMaquinaDb
 from models.catalogo_mdl import (
+    ActualizarRepuestosDeTipoDto,
     MaquinaCreateDto,
     MaquinaResponseDto,
     MaquinaUpdateDto,
+    RepuestoDeTipoResponseDto,
     TipoMaquinaCreateDto,
     TipoMaquinaResponseDto,
 )
 from models.common_mdl import PaginaResponseDto
 from repositories.maquinas_repository import RepositorioMaquinas
-from services.maquinas_service import ServicioMaquinas
+from services.maquinas_service import ErrorTipoMaquina, ServicioMaquinas
 
 router = APIRouter(prefix="/api/v0", tags=["Máquinas"])
 lectura = requiere_rol(
@@ -132,9 +134,53 @@ async def crear_tipo(
     usuario=Depends(escritura),
     servicio: ServicioMaquinas = Depends(obtener_servicio),
 ):
-    """Registra un tipo de máquina."""
+    """Registra un tipo de máquina, con su lista inicial de repuestos si se envía."""
     try:
-        return await servicio.repositorio.guardar(TipoMaquinaDb(**datos.model_dump()))
+        return await servicio.crear_tipo(datos.model_dump())
+    except ErrorTipoMaquina as rechazo:
+        await servicio.repositorio.sesion.rollback()
+        return error(rechazo.codigo_http, rechazo.codigo, rechazo.mensaje)
     except IntegrityError:
         await servicio.repositorio.sesion.rollback()
         return error(409, "duplicado", "Tipo de máquina duplicado.")
+
+
+def tipo_inexistente() -> JSONResponse:
+    return error(404, "tipo_inexistente", "Tipo de máquina inexistente.")
+
+
+@router.get(
+    "/tipos-maquina/{tipo_id}/repuestos",
+    response_model=PaginaResponseDto[RepuestoDeTipoResponseDto],
+)
+async def listar_repuestos_de_tipo(
+    tipo_id: int,
+    usuario=Depends(lectura),
+    servicio: ServicioMaquinas = Depends(obtener_servicio),
+):
+    """Lista los repuestos asociados al tipo de máquina y su cantidad mínima."""
+    if await servicio.repositorio.obtener(TipoMaquinaDb, tipo_id) is None:
+        return tipo_inexistente()
+    return await servicio.listar_repuestos_de_tipo(tipo_id)
+
+
+@router.put(
+    "/tipos-maquina/{tipo_id}/repuestos",
+    response_model=PaginaResponseDto[RepuestoDeTipoResponseDto],
+)
+async def reemplazar_repuestos_de_tipo(
+    tipo_id: int,
+    datos: ActualizarRepuestosDeTipoDto,
+    usuario=Depends(escritura),
+    servicio: ServicioMaquinas = Depends(obtener_servicio),
+):
+    """Reemplaza la lista de repuestos del tipo; si algún repuesto no es válido, la lista no cambia."""
+    if await servicio.repositorio.obtener(TipoMaquinaDb, tipo_id) is None:
+        return tipo_inexistente()
+    try:
+        return await servicio.reemplazar_repuestos_de_tipo(
+            tipo_id, [item.model_dump() for item in datos.items]
+        )
+    except ErrorTipoMaquina as rechazo:
+        await servicio.repositorio.sesion.rollback()
+        return error(rechazo.codigo_http, rechazo.codigo, rechazo.mensaje)

@@ -12,10 +12,12 @@ from fastapi.security import HTTPBearer
 
 from models.auth_mdl import AuthUserResponseDto
 from models.catalogo_mdl import (
+    ActualizarRepuestosDeTipoDto,
     MaquinaCreateDto,
     MaquinaResponseDto,
     MaquinaUpdateDto,
     RepuestoCreateDto,
+    RepuestoDeTipoResponseDto,
     RepuestoResponseDto,
     RepuestoUpdateDto,
     StockUbicacionResponseDto,
@@ -132,6 +134,18 @@ async def listar_tipos_maquina(
 @router.post("/tipos-maquina", summary="Crear tipo de máquina", tags=["Máquinas"], response_model=TipoMaquinaResponseDto, status_code=status.HTTP_201_CREATED, responses=ERRORS)
 async def crear_tipo_maquina(payload: TipoMaquinaCreateDto):
     """Crea un tipo de máquina para el catálogo del sistema."""
+    return _draft_route()
+
+
+@router.get("/tipos-maquina/{tipo_id}/repuestos", summary="Listar repuestos del tipo de máquina", tags=["Máquinas"], response_model=PaginaResponseDto[RepuestoDeTipoResponseDto], responses=ERRORS)
+async def listar_repuestos_de_tipo(tipo_id: int):
+    """Lista los repuestos asociados a un tipo de máquina y la cantidad mínima de cada uno."""
+    return _draft_route()
+
+
+@router.put("/tipos-maquina/{tipo_id}/repuestos", summary="Reemplazar repuestos del tipo de máquina", tags=["Máquinas"], response_model=PaginaResponseDto[RepuestoDeTipoResponseDto], responses=ERRORS)
+async def reemplazar_repuestos_de_tipo(tipo_id: int, payload: ActualizarRepuestosDeTipoDto):
+    """Reemplaza la lista completa de repuestos del tipo; una lista vacía la deja sin repuestos."""
     return _draft_route()
 
 

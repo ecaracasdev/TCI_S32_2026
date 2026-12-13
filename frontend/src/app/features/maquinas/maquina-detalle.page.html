@@ -75,6 +75,70 @@
       </div>
     </section>
 
+    <section hlmCard aria-labelledby="repuestos-tipo-titulo">
+      <div hlmCardHeader>
+        <h2 hlmCardTitle id="repuestos-tipo-titulo">{{ config.repuestosDelTipo.titulo }}</h2>
+        <p class="text-sm text-muted-foreground">{{ config.repuestosDelTipo.descripcion }}</p>
+      </div>
+      <div hlmCardContent class="flex flex-col gap-4">
+        @if (cargaLista() === 'cargando') {
+          <p role="status" class="text-sm text-muted-foreground">{{ config.repuestosDelTipo.cargando }}</p>
+        } @else if (cargaLista() === 'error') {
+          <div role="alert" class="flex flex-col items-start gap-3">
+            <p class="text-sm">{{ config.repuestosDelTipo.error }}</p>
+            <button hlmBtn variant="outline" size="sm" type="button" (click)="cargarLista()">
+              {{ config.reintentar }}
+            </button>
+          </div>
+        } @else if (puedeEditar) {
+          <app-lista-repuestos-tipo
+            [catalogo]="catalogo()"
+            [items]="borrador()"
+            [deshabilitado]="guardandoLista()"
+            (cambio)="borrador.set($event)"
+          />
+          @if (errorLista()) {
+            <p role="alert" class="text-sm text-destructive">{{ errorLista() }}</p>
+          }
+          @if (mensajeLista()) {
+            <p role="status" class="text-sm">{{ mensajeLista() }}</p>
+          }
+          <div class="flex flex-col gap-2 sm:flex-row sm:justify-end">
+            <button
+              hlmBtn
+              variant="outline"
+              type="button"
+              [disabled]="guardandoLista() || !listaModificada()"
+              (click)="descartarLista()"
+            >
+              {{ config.repuestosDelTipo.descartar }}
+            </button>
+            <button
+              hlmBtn
+              type="button"
+              [disabled]="guardandoLista() || !listaModificada()"
+              (click)="guardarLista()"
+            >
+              {{ guardandoLista() ? config.repuestosDelTipo.guardando : config.repuestosDelTipo.guardar }}
+            </button>
+          </div>
+        } @else if (listaGuardada().length === 0) {
+          <p class="text-sm text-muted-foreground">{{ config.repuestosDelTipo.vacia }}</p>
+        } @else {
+          <ul class="flex flex-col gap-2">
+            @for (item of listaGuardada(); track item.repuesto.id) {
+              <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3">
+                <span class="font-medium">{{ item.repuesto.codigo }} · {{ item.repuesto.nombre }}</span>
+                <span class="text-sm text-muted-foreground">
+                  {{ config.repuestosDelTipo.minimo }}: {{ item.cantidad_minima }}
+                </span>
+              </li>
+            }
+          </ul>
+        }
+      </div>
+    </section>
+
     <section hlmCard>
       <div hlmCardHeader>
         <h2 hlmCardTitle>Registro</h2>

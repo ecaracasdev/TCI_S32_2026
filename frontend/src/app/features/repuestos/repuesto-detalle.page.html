@@ -120,6 +120,64 @@
         </div>
       </section>
 
+      <section hlmCard aria-labelledby="historia-titulo">
+        <div hlmCardHeader>
+          <h2 hlmCardTitle id="historia-titulo">{{ config.historia.titulo }}</h2>
+          <p class="text-sm text-muted-foreground">{{ config.historia.descripcion }}</p>
+        </div>
+        <div hlmCardContent>
+          @if (cargaHistoria() === 'cargando') {
+            <p role="status" class="text-sm text-muted-foreground">{{ config.historia.cargando }}</p>
+          } @else if (cargaHistoria() === 'error') {
+            <div role="alert" class="flex flex-col items-start gap-3">
+              <p class="text-sm">{{ config.historia.error }}</p>
+              <button hlmBtn variant="outline" size="sm" type="button" (click)="cargarHistoria()">
+                {{ config.reintentar }}
+              </button>
+            </div>
+          } @else if (historia().length === 0) {
+            <p class="text-sm text-muted-foreground">{{ config.historia.vacia }}</p>
+          } @else {
+            <ul class="flex flex-col gap-3">
+              @for (m of historia(); track m.id) {
+                <li class="flex flex-col gap-2 rounded-lg border border-border p-4">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span hlmBadge [variant]="tipo(m).variante">{{ tipo(m).etiqueta }}</span>
+                    <span class="numeric text-lg font-semibold">{{ cantidad(m) }}</span>
+                  </div>
+                  <p class="text-sm text-muted-foreground">
+                    <time [attr.datetime]="m.ocurrido_en">{{ fecha(m.ocurrido_en) }}</time>
+                    · {{ config.historia.columnas.ubicacion }} {{ m.ubicacion.codigo }}
+                  </p>
+                  <p class="text-sm">
+                    @if (m.pedido_compra_id; as pedidoId) {
+                      @if (puedeVerPedidos()) {
+                        <a [routerLink]="['/pedidos-compra', pedidoId]" class="font-medium underline">
+                          {{ config.historia.pedido }} #{{ pedidoId }}
+                        </a>
+                      } @else {
+                        {{ config.historia.pedido }} #{{ pedidoId }}
+                      }
+                    }
+                    @if (m.reparacion_id; as reparacionId) {
+                      {{ config.historia.reparacion }} #{{ reparacionId }}
+                    }
+                    @if (m.reserva_id; as reservaId) {
+                      <a [routerLink]="['/reservas', reservaId]" class="font-medium underline">
+                        {{ config.historia.reserva }} #{{ reservaId }}
+                      </a>
+                    }
+                    @if (!m.pedido_compra_id && !m.reparacion_id && !m.reserva_id) {
+                      {{ m.motivo ?? config.historia.sinOrigen }}
+                    }
+                  </p>
+                </li>
+              }
+            </ul>
+          }
+        </div>
+      </section>
+
       <section hlmCard aria-labelledby="maquinas-titulo">
         <div hlmCardHeader>
           <h2 hlmCardTitle id="maquinas-titulo">{{ config.detalle.maquinas }}</h2>

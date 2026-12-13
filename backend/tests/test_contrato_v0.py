@@ -34,7 +34,6 @@ def operaciones(esquema: dict, prefijo: str = "/api/v0") -> set[tuple[str, str]]
 PENDIENTES_DE_IMPLEMENTAR = {
     ("GET", "/api/v0/auth/me"),
     ("GET", "/api/v0/repuestos/{repuesto_id}/stock"),
-    ("GET", "/api/v0/stock/movimientos"),
 }
 
 

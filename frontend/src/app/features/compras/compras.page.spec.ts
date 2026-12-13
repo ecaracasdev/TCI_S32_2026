@@ -53,6 +53,9 @@ class RepuestosFalso extends RepuestosService {
   crearUbicacion(): Observable<never> {
     throw new Error('no se usa');
   }
+  listarMovimientos() {
+  return of([]);
+  }
 }
 
 /** Devuelve, en orden, una respuesta por cada llamada a crear() y guarda lo que recibió. */

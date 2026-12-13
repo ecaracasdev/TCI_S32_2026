@@ -6,9 +6,10 @@ import { HlmButtonImports } from '@shared/ui/button';
 import { HlmCardImports } from '@shared/ui/card';
 import { DataTableComponent } from '@shared/ui/table';
 import { environment } from '../../../environments/environment';
+import { ROLES_CONSULTA_PEDIDOS, tieneAlgunRol } from '../../core/auth/roles.guard';
 import { SessionService } from '../../core/auth/session.service';
-import { ESTADOS_STOCK, REPUESTOS_CONFIG } from './repuestos.config';
-import { ROLES_ESCRITURA, RepuestoDto, estadoDe } from './repuestos.models';
+import { ESTADOS_STOCK, REPUESTOS_CONFIG, TIPOS_MOVIMIENTO } from './repuestos.config';
+import { MovimientoStockDto, ROLES_ESCRITURA, RepuestoDto, estadoDe } from './repuestos.models';
 import { RepuestosService } from './repuestos.service';
 
 type Carga = 'cargando' | 'listo' | 'error';
@@ -32,8 +33,14 @@ export class RepuestoDetallePage {
     this.sesion.roles().some((rol) => ROLES_ESCRITURA.includes(rol.toLowerCase())),
   );
 
+  protected readonly puedeVerPedidos = computed(() =>
+    tieneAlgunRol(this.sesion.roles(), ROLES_CONSULTA_PEDIDOS),
+  );
+
   protected readonly repuesto = signal<RepuestoDto | null>(null);
   protected readonly carga = signal<Carga>('cargando');
+  protected readonly historia = signal<MovimientoStockDto[]>([]);
+  protected readonly cargaHistoria = signal<Carga>('cargando');
 
   constructor() {
     this.cargar();
@@ -53,9 +60,42 @@ export class RepuestoDetallePage {
         next: (repuesto) => {
           this.repuesto.set(repuesto);
           this.carga.set('listo');
+          this.cargarHistoria(repuesto.id);
         },
         error: () => this.carga.set('error'),
       });
+  }
+
+  /** La historia falla por separado: si no carga, el resto de la ficha se sigue viendo. */
+  protected cargarHistoria(id: number | undefined = this.repuesto()?.id): void {
+    if (id === undefined) return;
+    this.cargaHistoria.set('cargando');
+    this.servicio
+      .listarMovimientos(id)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (movimientos) => {
+          this.historia.set(movimientos);
+          this.cargaHistoria.set('listo');
+        },
+        error: () => this.cargaHistoria.set('error'),
+      });
+  }
+
+  protected tipo(movimiento: MovimientoStockDto) {
+    return TIPOS_MOVIMIENTO[movimiento.tipo_movimiento];
+  }
+
+  /** Lo que cambió en el stock físico; si solo cambió lo reservado, esa variación. */
+  protected cantidad(movimiento: MovimientoStockDto): string {
+    const fisica = movimiento.variacion_fisica;
+    const variacion = fisica !== 0 ? fisica : movimiento.variacion_reservada;
+    const texto = variacion > 0 ? `+${variacion}` : `${variacion}`;
+    return fisica !== 0 ? texto : `${texto} ${this.config.historia.reservado}`;
+  }
+
+  protected fecha(valor: string): string {
+    return new Date(valor).toLocaleString('es-AR');
   }
 
   protected info(repuesto: RepuestoDto) {

@@ -1,5 +1,6 @@
 import { Observable } from 'rxjs';
 import {
+  MovimientoStockDto,
   RepuestoCreateDto,
   RepuestoDto,
   RepuestoUpdateDto,
@@ -19,4 +20,6 @@ export abstract class RepuestosService {
   abstract actualizar(id: number, cambios: RepuestoUpdateDto): Observable<RepuestoDto>;
   abstract listarUbicaciones(): Observable<UbicacionDto[]>;
   abstract crearUbicacion(datos: UbicacionCreateDto): Observable<UbicacionDto>;
+  /** Historia del repuesto: sus movimientos de stock, del más reciente al más antiguo. */
+  abstract listarMovimientos(repuestoId: number): Observable<MovimientoStockDto[]>;
 }

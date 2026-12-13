@@ -121,7 +121,7 @@ Con el **empleado** (volver a entrar con `empleado@test`):
 
 ## 7. Reservas: RN-05 y RN-10 (3 minutos)
 
-Las reservas todavía no tienen pantalla: se muestran con la API desde la terminal. Para ver el efecto, dejar abierto en el navegador (como empleado) el detalle de **REP-00087, Filtro de aceite FO-18** (en **Repuestos**, escribir `filtro`, tocar **Buscar** y entrar con el nombre) y recargarlo después de cada paso.
+Las reservas tienen pantalla (menú **Reservas**); acá se muestran además con la API desde la terminal. Para ver el efecto, dejar abierto en el navegador (como empleado) el detalle de **REP-00087, Filtro de aceite FO-18** (en **Repuestos**, escribir `filtro`, tocar **Buscar** y entrar con el nombre) y recargarlo después de cada paso.
 
 **Antes:** físico 4, reservado 0, disponible 4.
 
@@ -233,9 +233,13 @@ El sistema permite consultar pedidos, asignar responsables, revisar, aprobar y c
 
 Se rechaza el uso con el faltante. El CUN-01 prevé ofrecer un pedido de compra (RN-03) y dejar la incidencia "Pendiente de repuesto": eso depende de la integración de ese flujo.
 
-**"¿Por qué las reservas no tienen pantalla?"**
+**"¿Se pueden operar las reservas desde la pantalla?"**
 
-Priorizamos la regla de negocio con sus tests (RN-05 y RN-10), que era lo que faltaba. La pantalla queda pendiente.
+Sí. El menú **Reservas** permite listar, crear (empleado y encargado), ejecutar con la cantidad consumida de cada partida y liberar (solo encargado, RN-05). Lo no consumido se libera al ejecutar (RN-10). Todo queda en PostgreSQL y se mantiene al recargar.
+
+**"¿El escáner de QR y el reconocimiento por foto funcionan?"**
+
+El botón "Escanear" de registrar uso y de reportar incidencia está **simulado**: completa un código de demostración, no usa la cámara. En el alta de repuesto hay lectura con la cámara del navegador, solo en navegadores compatibles y con HTTPS o `localhost`, sin prueba reproducible. El reconocimiento por foto **no está implementado**; las fotos de una incidencia son solo adjuntos. El detalle está en `docs/alcance-qr-foto.md`.
 
 **"¿Qué pasa si dos empleados usan o reservan la última unidad a la vez?"**
 
