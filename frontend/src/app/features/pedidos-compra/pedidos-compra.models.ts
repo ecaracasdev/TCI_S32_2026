@@ -29,6 +29,19 @@ export interface ItemPedidoCompraDto {
   cantidad_solicitada: number;
 }
 
+/** Partida de un pedido nuevo (ItemPedidoCompraCreateDto del contrato v0). */
+export interface ItemPedidoCompraCreateDto {
+  repuesto_id: number;
+  cantidad_solicitada: number;
+}
+
+/** Cuerpo de POST /api/v0/pedidos-compra (PedidoCompraCreateDto del contrato v0). */
+export interface PedidoCompraCreateDto {
+  urgencia?: UrgenciaCompra;
+  motivo?: string | null;
+  items: ItemPedidoCompraCreateDto[];
+}
+
 export interface UbicacionDto {
   id: number;
   codigo: string;

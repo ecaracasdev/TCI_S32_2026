@@ -1,10 +1,20 @@
 import { Component, DestroyRef, computed, inject, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Router } from '@angular/router';
+import {
+  ROLES_CONSULTA_PEDIDOS,
+  ROLES_CREACION_PEDIDOS,
+  tieneAlgunRol,
+} from '../../core/auth/roles.guard';
+import { SessionService } from '../../core/auth/session.service';
 import { HlmBadgeImports } from '@shared/ui/badge';
 import { HlmButtonImports } from '@shared/ui/button';
 import { HlmCardImports } from '@shared/ui/card';
 import { SearchComponent, type SearchFunction } from '@shared/ui/search';
 import { DataTableComponent } from '@shared/ui/table';
+import { PedidoCompraCreateDto } from '../pedidos-compra/pedidos-compra.models';
+import { PedidosCompraService } from '../pedidos-compra/pedidos-compra.service';
 import { RepuestoDto, estadoDe } from '../repuestos/repuestos.models';
 import { RepuestosService } from '../repuestos/repuestos.service';
 import { COMPRAS_CONFIG } from './compras.config';
@@ -27,6 +37,9 @@ const normalizar = (texto: string): string =>
 })
 export class ComprasPage {
   private readonly servicio = inject(RepuestosService);
+  private readonly pedidos = inject(PedidosCompraService);
+  private readonly router = inject(Router);
+  private readonly sesion = inject(SessionService);
   private readonly destroyRef = inject(DestroyRef);
 
   protected readonly config = COMPRAS_CONFIG;
@@ -35,6 +48,16 @@ export class ComprasPage {
   protected readonly termino = signal('');
   protected readonly vista = signal<Vista>('sin_stock');
   protected readonly mostrarResumen = signal(false);
+  /** Mientras se guarda el pedido: bloquea los botones para no crear dos veces. */
+  protected readonly guardando = signal(false);
+  /** Texto del error si el backend rechazó el pedido; null si no hubo error. */
+  protected readonly errorGuardado = signal<string | null>(null);
+  /** Aviso de éxito para quien no puede abrir el pedido creado (por ejemplo, el empleado). */
+  protected readonly pedidoCreado = signal<number | null>(null);
+
+  /** Gerencia es solo lectura: no ve el botón de generar. */
+  protected readonly puedeCrear = computed(() => tieneAlgunRol(this.sesion.roles(), ROLES_CREACION_PEDIDOS));
+  private readonly puedeVerPedidos = computed(() => tieneAlgunRol(this.sesion.roles(), ROLES_CONSULTA_PEDIDOS));
   protected readonly repuestos = signal<RepuestoDto[]>([]);
 
   /** Cantidad a pedir por repuesto (id -> cantidad). 0 marca un valor inválido escrito a mano. */
@@ -220,11 +243,70 @@ export class ComprasPage {
 
   protected abrirResumen(): void {
     if (this.puedeRevisar()) {
+      this.errorGuardado.set(null);
       this.mostrarResumen.set(true);
     }
   }
 
   protected cerrarResumen(): void {
+    if (this.guardando()) {
+      return;
+    }
+    this.errorGuardado.set(null);
     this.mostrarResumen.set(false);
+  }
+
+  /** Cuerpo de POST /api/v0/pedidos-compra, armado con lo que se ve en el resumen. */
+  private armarPedido(): PedidoCompraCreateDto {
+    return {
+      urgencia: this.urgencia(),
+      motivo: this.config.motivoPedido,
+      items: this.lineas().map((linea) => ({
+        repuesto_id: linea.repuesto.id,
+        cantidad_solicitada: linea.cantidad,
+      })),
+    };
+  }
+
+  /**
+   * Guarda el pedido. Solo si el backend responde bien se limpia la selección y se abre el
+   * pedido creado; si falla, el resumen queda abierto con el error y no se muestra éxito.
+   */
+  protected confirmar(): void {
+    if (this.guardando() || !this.puedeRevisar()) {
+      return;
+    }
+
+    this.guardando.set(true);
+    this.errorGuardado.set(null);
+    this.pedidoCreado.set(null);
+
+    this.pedidos
+      .crear(this.armarPedido())
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (pedido) => {
+          this.guardando.set(false);
+          this.seleccion.set(new Set<number>());
+          this.mostrarResumen.set(false);
+          if (this.puedeVerPedidos()) {
+            void this.router.navigate(['/pedidos-compra', pedido.id]);
+          } else {
+            // El empleado crea el pedido pero no tiene la pantalla de pedidos: se lo avisa acá.
+            this.pedidoCreado.set(pedido.id);
+          }
+        },
+        error: (error: unknown) => {
+          this.guardando.set(false);
+          this.errorGuardado.set(this.mensajeDe(error));
+        },
+      });
+  }
+
+  /** Usa el mensaje que manda el backend ({ mensaje }) y, si no hay, el texto genérico. */
+  private mensajeDe(error: unknown): string {
+    const detalle = error instanceof HttpErrorResponse ? (error.error as { mensaje?: unknown } | null) : null;
+    const mensaje = typeof detalle?.mensaje === 'string' ? detalle.mensaje : null;
+    return mensaje ? `${this.config.errorGuardar} ${mensaje}` : this.config.errorGuardar;
   }
 }
